@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * safari_snapshot spends its size on what the agent reads, not on layout markup. On a table
- * layout (news.ycombinator.com, 2026-10-20) the <table><tr><td><span> wrappers and the origin
- * repeated on every link were most of a 24.7k-character snapshot. Runs the extension's real
- * snapshot page function in jsdom.
+ * safari_snapshot spends its size on what an agent reads. On a table layout the bare
+ * <table><tr><td><span> wrappers and the page's origin, repeated on every link, were most of
+ * the snapshot (idea from PR #200 by @fahadjibransheikh). A layout element with nothing of
+ * its own now collapses to its content, and a same-origin link is shown as its path. Runs
+ * the extension's own snapshot page function under jsdom.
  *
  * Run:  node --test test/snapshot-compact.test.mjs
  */
@@ -12,42 +13,47 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 
-const BACKGROUND = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+const SOURCE = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 
-function snapshotFunction() {
-  const start = BACKGROUND.indexOf('case "snapshot":');
-  const from = BACKGROUND.indexOf("(rootSelector, snapshotGen) => {", start);
-  const to = BACKGROUND.indexOf("}, [payload.selector || null", from);
-  assert.ok(start >= 0 && from > start && to > from, "snapshot page function should exist");
-  return BACKGROUND.slice(from, to + 1);
+function pageFunction() {
+  const caseAt = SOURCE.indexOf('case "snapshot":');
+  const begin = SOURCE.indexOf("(rootSelector, snapshotGen) => {", caseAt);
+  const end = SOURCE.indexOf("}, [payload.selector || null", begin);
+  assert.ok(caseAt >= 0 && begin > caseAt && end > begin, "the snapshot page function is where this test looks");
+  return SOURCE.slice(begin, end + 1);
 }
 
-function snapshot(html, url = "https://news.example.com/") {
-  const dom = new JSDOM(html, { url, runScripts: "outside-only", pretendToBeVisual: true });
-  // jsdom has no layout: report every element as a 10x10 box so the walk sees it as visible.
-  dom.window.Element.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 10, height: 10 });
-  return dom.window.eval(`(${snapshotFunction()})(null, 0)`);
+function snapshotOf(body) {
+  const dom = new JSDOM(`<body>${body}</body>`, { url: "https://news.example.com/", runScripts: "outside-only", pretendToBeVisual: true });
+  const { window } = dom;
+  // No layout in jsdom: every element gets a real box, so the walk treats it as visible.
+  window.Element.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, right: 40, bottom: 20, width: 40, height: 20 });
+  return String(window.eval(`(${pageFunction()})(null, 0)`));
 }
 
-test("layout wrappers collapse to their content, keeping words apart", () => {
-  const out = snapshot(`<body><table><tr><td><span>1.</span></td><td><span>
-    <a href="/item?id=1">First story</a></span></td></tr>
-    <tr><td><span><span>396 points</span> by <a href="/user?id=ggcr">ggcr</a></span></td></tr></table></body>`);
-  assert.doesNotMatch(out, /<(table|tr|td|span)\b/, `layout tags left in: ${out}`);
-  assert.match(out, /<a ref="0_\d+" href="\/item\?id=1">First story<\/a>/);
+test("bare table cells and spans collapse to their text, and words stay apart", () => {
+  const out = snapshotOf(
+    `<table><tr><td><span>1.</span></td><td><span><a href="/item?id=1">First story</a></span></td></tr>` +
+    `<tr><td><span><span>396 points</span> by <a href="/user?id=a">a</a></span></td></tr></table>`
+  );
+  assert.doesNotMatch(out, /<(table|tr|td|span)\b/, out);
+  assert.match(out, /1\. +<a ref="[^"]+" href="\/item\?id=1">First story<\/a>/);
   assert.match(out, /396 points by/);
-  assert.match(out, /1\. +<a/, "cells of a row stay separated");
 });
 
-test("same-origin links lose the origin; other origins keep it", () => {
-  const out = snapshot(`<body><p><a href="https://news.example.com/newest">new</a>
-    <a href="https://github.com/x/y">gh</a></p></body>`);
+test("a same-origin link shows its path; another origin keeps the full URL", () => {
+  const out = snapshotOf(`<p><a href="https://news.example.com/newest">new</a> <a href="https://other.example.org/x">x</a></p>`);
   assert.match(out, /href="\/newest"/);
-  assert.match(out, /href="https:\/\/github\.com\/x\/y"/);
+  assert.match(out, /href="https:\/\/other\.example\.org\/x"/);
 });
 
-test("a wrapper with attributes of its own is kept", () => {
-  const out = snapshot(`<body><div role="dialog" aria-label="Sign in"><span>Email</span><input name="e"></div></body>`);
-  assert.match(out, /<div role="dialog" aria-label="Sign in">/);
-  assert.match(out, /<input ref="0_\d+"/);
+test("a wrapper with an id, a role or a label of its own is kept", () => {
+  const out = snapshotOf(
+    `<div id="app"><span role="status">Saved</span><div aria-label="Sign in"><input name="e"></div><div><span>plain</span></div></div>`
+  );
+  assert.match(out, /<div id="app">/);
+  assert.match(out, /<span role="status">Saved<\/span>/);
+  assert.match(out, /<div aria-label="Sign in"><input ref="[^"]+"/);
+  assert.match(out, /plain/);
+  assert.doesNotMatch(out, /<(div|span)>/, "a bare wrapper is left in");
 });

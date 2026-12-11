@@ -36,26 +36,101 @@ async function _storedReloadHandoffToken() {
     : "";
 }
 
+// A downloaded app carries no token: the user pairs it once (`npx safari-mcp pair`, then the
+// popup), and the token lands here. Pages cannot read extension storage. The extension's own
+// content scripts could, but they cannot present it: their requests carry the page's
+// origin, which the bridge refuses before it reads any token. The wake capability they do
+// need stays a separate derived value (_publishContentWakeToken).
+const _PAIRED_BRIDGE_TOKEN_KEY = "mcpPairedBridgeTokenV1";
+// "" = no known credential problem; "unpaired" = no token at all; "rejected" = a bridge
+// answered 401 to this worker's token. The popup offers pairing for the last two.
+let _bridgeAuthProblem = "";
+
 async function _bridgeAuthToken() {
   if (!_bridgeAuthTokenPromise) {
-    // Bounded: an extension-resource fetch that never settles would wedge every
-    // connect() behind it — this is the one await before /connect with no timeout.
-    _bridgeAuthTokenPromise = fetch(browser.runtime.getURL("bridge-auth-token"), {
-      cache: "no-store",
-      signal: AbortSignal.timeout(5000),
-    }).then(async (response) => {
+    _bridgeAuthTokenPromise = (async () => {
+      // A pairing is newer than any build, so it wins over a built-in token.
+      const stored = await browser.storage.local.get(_PAIRED_BRIDGE_TOKEN_KEY).catch(() => ({}));
+      const paired = String(stored?.[_PAIRED_BRIDGE_TOKEN_KEY] || "");
+      if (/^[0-9a-f]{64}$/.test(paired)) return paired;
+      // A locally built app has the token as a private resource (scripts/embed-bridge-token.sh).
+      // Bounded: an extension-resource fetch that never settles would wedge every
+      // connect() behind it — this is the one await before /connect with no timeout.
+      const response = await fetch(browser.runtime.getURL("bridge-auth-token"), {
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      });
       if (!response.ok) throw new Error("Safari MCP bridge authentication resource is unavailable");
       const token = (await response.text()).trim();
       if (!/^[0-9a-f]{64}$/.test(token)) {
         throw new Error("Safari MCP bridge authentication resource is invalid");
       }
       return token;
-    }).catch((error) => {
+    })().catch((error) => {
       _bridgeAuthTokenPromise = null;
       throw error;
     });
   }
   return _bridgeAuthTokenPromise;
+}
+
+function _showPairingNeeded(problem) {
+  _bridgeAuthProblem = problem;
+  browser.storage.local.set({ mcpStatus: problem }).catch(() => {});
+  try {
+    browser.action.setBadgeText({ text: "PAIR" });
+    browser.action.setBadgeBackgroundColor({ color: "#FF9800" });
+  } catch {}
+}
+
+// Trades a code from `npx safari-mcp pair` for the bridge token. Every profile daemon reads
+// the same ~/.safari-mcp-bridge-token, so whichever bridge answers first can pair. A daemon
+// from before pairing answers 404 and is skipped: a newer one may listen on another port.
+async function _pairWithBridge(code) {
+  let oldServer = false;
+  const stored = await browser.storage.local.get("mcpBridgeUrl").catch(() => ({}));
+  const candidates = [
+    stored.mcpBridgeUrl,
+    ...BRIDGE_PORTS.map((port) => `http://127.0.0.1:${port}`),
+  ].filter((url, index, all) => url && all.indexOf(url) === index);
+  for (const bridgeUrl of candidates) {
+    let response;
+    try {
+      response = await fetch(`${bridgeUrl}/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: String(code || "").slice(0, 64) }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      continue; // nothing listens on this port
+    }
+    if (response.status === 404) {
+      oldServer = true;
+      continue;
+    }
+    const reply = await response.json().catch(() => ({}));
+    const token = String(reply?.token || "");
+    if (!response.ok || !/^[0-9a-f]{64}$/.test(token)) {
+      return { ok: false, error: String(reply?.error || `The Safari MCP server refused the code (HTTP ${response.status}).`) };
+    }
+    await browser.storage.local.set({ [_PAIRED_BRIDGE_TOKEN_KEY]: token });
+    _bridgeAuthTokenPromise = null;
+    _bridgeAuthProblem = "";
+    _publishContentWakeToken().catch(() => {});
+    if (!isConnected) {
+      if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+      _reconnectDelay = 3000;
+      updateBadge("");
+      connect(); // a connect already in flight retries in 3 s with the new token
+    }
+    return { ok: true };
+  }
+  if (oldServer) {
+    return { ok: false, error: "This Safari MCP server is too old to pair. Update it (npx safari-mcp@latest), restart your MCP client, and try again." };
+  }
+  return { ok: false, error: "No Safari MCP server is running. Start your MCP client (it starts safari-mcp), then try again." };
 }
 
 async function _bridgeFetch(url, init = {}) {
@@ -517,6 +592,21 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true });
     return false;
   }
+  // command-content.js asks whether its own tab is one the bridge owns, to keep that page
+  // rendering while hidden (content.js). Answers only about the sender's top frame, with
+  // a boolean: no tab id, receipt or session leaves the worker.
+  if (msg?.action === "mcpTabOwnedV1") {
+    if (Object.keys(msg).length !== 1) return false;
+    const tabId = sender?.tab?.id;
+    if (!Number.isInteger(tabId) || sender.frameId > 0) return false; // Safari may omit frameId; the asker checks it is the top frame
+    // A returned Promise, not sendResponse + `return true`: Safari dropped the async
+    // sendResponse here and the page got undefined.
+    // _sessionOwnedTabs, not the receipts: a new tab is owned before it navigates, but its
+    // receipt is minted after, so the page's first load would ask too early.
+    return _hydrateOwnedTabs().catch(() => {}).then(() => ({
+      owned: _tokenByTabId.has(tabId) || [..._sessionOwnedTabs.values()].some((ids) => ids.has(tabId)),
+    }));
+  }
   if (msg.action === "setEnabled") {
     _enabled = msg.enabled;
     if (!_enabled) {
@@ -536,8 +626,13 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.action === "getStatus") {
-    sendResponse({ connected: isConnected, enabled: _enabled });
+    sendResponse({ connected: isConnected, enabled: _enabled, auth: _bridgeAuthProblem });
     return false; // Synchronous response
+  }
+  // Only the popup pairs. A content script's message always names its sender tab.
+  if (msg.action === "pairBridge") {
+    if (sender?.tab) return false;
+    return _pairWithBridge(msg.code); // a Promise: Safari drops an async sendResponse
   }
   return false;
 });
@@ -648,12 +743,28 @@ async function connect() {
     pollAbort = null;
   }
 
+  if (!(await _bridgeAuthToken().catch(() => ""))) {
+    // A downloaded app before its first pairing. Pairing calls connect() itself; the retry
+    // only covers a built-in token whose read failed once.
+    if (_restartInvalidatedConnect(pollGeneration)) return;
+    _showPairingNeeded("unpaired");
+    scheduleReconnect();
+    _connecting = false;
+    return;
+  }
+
   const storedBridge = await browser.storage.local.get("mcpBridgeUrl").catch(() => ({}));
   const candidates = [
     storedBridge.mcpBridgeUrl,
     ...BRIDGE_PORTS.map((port) => `http://127.0.0.1:${port}`),
   ].filter((url, index, all) => url && all.indexOf(url) === index);
 
+  // A daemon answers 423 while another healthy worker holds its lease. That holder may be
+  // another profile's worker on a port this worker remembered from an earlier run, so a
+  // 423 is remembered and the scan goes on; the short lease retry runs only when no
+  // candidate takes this worker.
+  let leaseHeld = false;
+  let tokenRejected = false;
   for (const candidate of candidates) {
     try {
       HTTP_URL = candidate;
@@ -674,13 +785,10 @@ async function connect() {
       });
       if (_restartInvalidatedConnect(pollGeneration)) return;
       if (res.status === 423) {
-        isConnected = false;
-        updateBadge("");
-        _stopHeartbeat();
-        scheduleReconnect(3000);
-        _connecting = false;
-        return;
+        leaseHeld = true;
+        continue;
       }
+      if (res.status === 401) tokenRejected = true;
       if (!res.ok) continue;
 
       const data = await res.json().catch(() => ({}));
@@ -723,6 +831,7 @@ async function connect() {
       await browser.storage.local.set({ mcpBridgeUrl: HTTP_URL }).catch(() => {});
       if (_restartInvalidatedConnect(pollGeneration)) return;
       isConnected = true;
+      _bridgeAuthProblem = "";
       _reconnectDelay = 3000; // Reset backoff on success
       // A retry scheduled before this attempt succeeded (the wake alarm, a lease-held
       // backoff) would run connect() again seconds later, invalidate this healthy loop and
@@ -740,8 +849,21 @@ async function connect() {
   // No matching server available — retry with exponential backoff.
   if (_restartInvalidatedConnect(pollGeneration)) return;
   isConnected = false;
-  updateBadge("");
-  scheduleReconnect();
+  if (tokenRejected && !leaseHeld) {
+    // A stale built-in token, or a pairing older than the bridge's token file: the user has
+    // to pair (again). The retry stays on, since the bridge that knows this token may not be up yet.
+    _showPairingNeeded("rejected");
+  } else {
+    _bridgeAuthProblem = "";
+    updateBadge("");
+  }
+  if (leaseHeld) {
+    // This worker may be the valid successor once the lease holder exits.
+    _stopHeartbeat();
+    scheduleReconnect(3000);
+  } else {
+    scheduleReconnect();
+  }
   _connecting = false;
 }
 
@@ -1223,7 +1345,11 @@ async function handleCommand(type, payload) {
         if (sel) {
           const el = document.querySelector(sel);
           if (!el) return null;
-          return el.value !== undefined && el.value !== "" ? el.value.substring(0, maxLen) : (el.innerText || el.textContent || "").substring(0, maxLen);
+          if (el.value === undefined || el.value === "") return (el.innerText || el.textContent || "").substring(0, maxLen);
+          // A password, one-time-code or card field: say it is filled, never what it holds
+          // (sensitive-fields.js is the definition; Safari runs this function on its own).
+          const secret = (el) => (el.tagName === "INPUT" && el.type === "password") || /(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S*)(?:\s|$)/i.test(el.getAttribute("autocomplete") || "");
+          return secret(el) ? `[redacted ${String(el.value).length} chars]` : el.value.substring(0, maxLen);
         }
         const bodyText = document.body?.innerText || document.body?.textContent || "";
         return JSON.stringify({ title: document.title, url: location.href, text: bodyText.substring(0, maxLen) });
@@ -1538,20 +1664,41 @@ async function handleCommand(type, payload) {
         const anchorTarget = anchor ? (anchor.getAttribute("target") || "") : "";
         // One click only. Calling `.click()` and then dispatching another click used to
         // toggle custom comboboxes open and immediately closed. Dispatch from the leaf so
-        // event.target/currentTarget match a real click; explicit navigation/form handling
-        // below supplies the native defaults synthetic dispatch does not guarantee.
-        const clickEvent = new MouseEvent("click", { ...s, buttons: 0 });
-        const notPrevented = from.dispatchEvent(clickEvent);
+        // event.target/currentTarget match a real click. That click also submits a submit
+        // button's form, and preventDefault cancels the submit, so the fallback below runs
+        // only when the click did neither (#208: the form went out twice, and a cancelled
+        // submit went out anyway). This function runs serialized in the page, so the
+        // checks are inline.
+        let form = null;
+        if (!el.disabled) {
+          if ((el.tagName === "BUTTON" || el.tagName === "INPUT") && (el.type === "submit" || el.type === "image")) form = el.form || null;
+          else if (el.type === "submit" && el.closest) form = el.closest("form");
+        }
+        let submitSeen = false;
+        const onSubmit = (event) => { if (form && event.target === form) submitSeen = true; };
+        const onInvalid = (event) => {
+          const field = event.target;
+          if (form && field && (field.form === form || form.contains(field))) submitSeen = true;
+        };
+        window.addEventListener("submit", onSubmit, true);
+        window.addEventListener("invalid", onInvalid, true);
+        let notPrevented;
+        try {
+          notPrevented = from.dispatchEvent(new MouseEvent("click", { ...s, buttons: 0 }));
+        } finally {
+          window.removeEventListener("submit", onSubmit, true);
+          window.removeEventListener("invalid", onInvalid, true);
+        }
         if (href && notPrevented && location.href === beforeUrl && (!anchorTarget || anchorTarget === "_self")) {
           return "__MCP_NAVIGATE__:" + href;
         }
 
-        // Form submit fallback — use requestSubmit to fire submit event + validation
-        const form = el.closest ? el.closest("form") : null;
-        if (form && (el.type === "submit" || (el.tagName === "BUTTON" && el.type !== "button" && el.type !== "reset"))) {
+        // Form submit fallback — requestSubmit fires the submit event and validation
+        if (form && notPrevented && !submitSeen) {
+          const submitter = el.tagName === "BUTTON" || el.tagName === "INPUT" ? el : undefined;
           try {
             if (form.requestSubmit) {
-              form.requestSubmit(el.type === "submit" ? el : undefined);
+              form.requestSubmit(submitter);
             } else {
               form.submit();
             }
@@ -2155,6 +2302,9 @@ async function handleCommand(type, payload) {
         // Shared by both walk() and the child-frame wrapper below. Keeping this in
         // walk() made every non-empty child frame throw when its URL was escaped.
         const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        // A password, one-time-code or card field shows only that it is filled
+        // (sensitive-fields.js is the definition; Safari runs this function on its own).
+        const secret = (el) => (el.tagName === "INPUT" && el.type === "password") || /(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S*)(?:\s|$)/i.test(el.getAttribute("autocomplete") || "");
         // Refs must be unique across child frames because click/fill later search all
         // frames for the exact data attribute.  Keep the historical top-frame format
         // and give each child document a stable per-document namespace.
@@ -2170,6 +2320,10 @@ async function handleCommand(type, payload) {
           if (!el || el.nodeType !== 1) return false;
           const cs = window.getComputedStyle(el);
           if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") return false;
+          // display:contents has no box of its own (a 0x0 rect), and walk() stops at an
+          // invisible node, so a whole app mounted in such a root came back empty (#187).
+          // Its children decide.
+          if (cs.display === "contents") return true;
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         }
@@ -2235,12 +2389,14 @@ async function handleCommand(type, payload) {
           const title = el.getAttribute("title");
           if (title) attrs += ` title="${esc(title.substring(0, 80))}"`;
           if (el.value && ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) {
-            attrs += ` value="${esc(String(el.value).substring(0, 50))}"`;
+            attrs += ` value="${secret(el) ? `[redacted ${String(el.value).length} chars]` : esc(String(el.value).substring(0, 50))}"`;
           }
           if (el.type && el.tagName === "INPUT") attrs += ` type="${esc(el.type)}"`;
           if (el.href && el.tagName === "A") {
-            // Same-origin links as a path: the origin repeated on every link was a large share of a snapshot.
-            const href = el.href.startsWith(location.origin + "/") ? el.href.slice(location.origin.length) : el.href;
+            // A link on this page's origin is shown as its path: the origin repeated on every
+            // link was a large share of a snapshot.
+            const sameOrigin = el.href.startsWith(location.origin + "/");
+            const href = sameOrigin ? el.href.slice(location.origin.length) : el.href;
             attrs += ` href="${esc(href.substring(0, 100))}"`;
           }
           if (el.disabled) attrs += " disabled";
@@ -2280,10 +2436,10 @@ async function handleCommand(type, payload) {
 
           if (!children.trim() && !interactive) return "";
 
-          // A layout wrapper with nothing of its own to say is only its content: on table and
-          // div layouts the <tr><td><span> tags outweighed the text. Block wrappers keep a line
-          // break and inline ones a space, so neighbouring texts do not run together.
-          if (!interactive && !attrs && ["div", "span", "table", "tbody", "thead", "tr", "td", "th"].includes(tag)) {
+          // A layout element with nothing of its own (no ref, role, id, label or title) is only
+          // its content. On table and div layouts these tags outweighed the text. Block ones
+          // leave a line break and cells and spans a space, so neighbouring texts stay apart.
+          if (!attrs && ["div", "span", "table", "tr", "td", "th"].includes(tag)) {
             return children.trim() + (["span", "td", "th"].includes(tag) ? " " : "\n");
           }
 
@@ -2687,11 +2843,16 @@ async function handleCommand(type, payload) {
         const r = el.getBoundingClientRect();
         const attrs = {};
         for (const a of el.attributes) attrs[a.name] = a.value;
+        // A password, one-time-code or card field: its value and value attribute are masked
+        // (sensitive-fields.js is the definition; Safari runs this function on its own).
+        const secret = (el) => (el.tagName === "INPUT" && el.type === "password") || /(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S*)(?:\s|$)/i.test(el.getAttribute("autocomplete") || "");
+        const mask = (v) => (v && secret(el) ? `[redacted ${String(v).length} chars]` : v);
+        if (attrs.value) attrs.value = mask(attrs.value);
         return JSON.stringify({
           tag: el.tagName, text: (el.innerText || el.textContent || "").substring(0, 200),
           rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
           visible: cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0,
-          attrs, value: el.value, checked: el.checked, disabled: el.disabled,
+          attrs, value: mask(el.value), checked: el.checked, disabled: el.disabled,
         });
       }, [payload.selector], tabId);
       return result || "Element not found: " + payload.selector;
@@ -2701,6 +2862,9 @@ async function handleCommand(type, payload) {
     case "query_all": {
       const queryFn = (selector, limit) => {
         const els = (window.__mcpDeepQueryAll || document.querySelectorAll.bind(document))(selector, limit);
+        // A password, one-time-code or card field: its value is masked
+        // (sensitive-fields.js is the definition; Safari runs this function on its own).
+        const secret = (el) => (el.tagName === "INPUT" && el.type === "password") || /(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S*)(?:\s|$)/i.test(el.getAttribute("autocomplete") || "");
         const results = [];
         for (let i = 0; i < Math.min(els.length, limit); i++) {
           const el = els[i];
@@ -2708,7 +2872,7 @@ async function handleCommand(type, payload) {
           results.push({
             index: i, tag: el.tagName,
             text: (el.innerText || "").substring(0, 100),
-            href: el.href || "", value: el.value || "",
+            href: el.href || "", value: el.value && secret(el) ? `[redacted ${String(el.value).length} chars]` : el.value || "",
             id: el.id || "", name: el.name || "", type: el.type || "",
             placeholder: el.getAttribute("placeholder") || "",
             ariaLabel: el.getAttribute("aria-label") || "",
@@ -3907,11 +4071,31 @@ async function sendContentCommand(tabId, type, payload, timeoutMs = 1500) {
             const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
             let from = document.elementFromPoint(cx, cy);
             if (!from || !(from === el || el.contains(from))) from = el;
-            try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
-            from.dispatchEvent(new MouseEvent("click", {
+            const common = {
               bubbles: true, cancelable: true, composed: true, view: window,
-              clientX: cx, clientY: cy, button: 0, buttons: 0, detail: 1,
-            }));
+              clientX: cx, clientY: cy, button: 0, detail: 1,
+            };
+            // Same sequence as handleClick in command-content.js: a bare click leaves
+            // anything that opens on pointerdown shut (Radix menus), while reporting success.
+            // Meta's rel=dialog gate is the exception, the prelude harms it there too.
+            const anchor = el.closest ? el.closest("a[href]") : null;
+            if (anchor && anchor.getAttribute("rel") === "dialog") {
+              from.dispatchEvent(new MouseEvent("click", { ...common, buttons: 0 }));
+              return;
+            }
+            const pointer = { ...common, pointerId: 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1 };
+            const fire = (eventType, buttons) => from.dispatchEvent(eventType.startsWith("pointer")
+              ? new PointerEvent(eventType, { ...pointer, buttons, pressure: buttons ? 0.5 : 0 })
+              : new MouseEvent(eventType, { ...common, buttons }));
+            for (const eventType of ["pointerover", "mouseover", "pointerenter", "mouseenter", "pointermove", "mousemove"]) {
+              fire(eventType, 0);
+            }
+            fire("pointerdown", 1);
+            fire("mousedown", 1);
+            try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+            fire("pointerup", 0);
+            fire("mouseup", 0);
+            fire("click", 0);
           } catch (_) {}
         }, 0);
         return { ok: true, result: "Scheduled " + commandType };

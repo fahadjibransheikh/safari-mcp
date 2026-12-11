@@ -47,14 +47,14 @@ test("closes by an MCP close_tab are not reported; other closes of owned tabs ar
 
 test("events are queued only from a reply the server accepted, and a dead session's are dropped", () => {
   assert.match(INDEX, /accepted = _handleExtensionResponse\(msg, respondingWorkerId\);\s*if \(accepted\) _queueTabEvents\(msg\.events\);/);
-  assert.match(between(INDEX, "async function _closeSessionTabs(", "\n}\n"), /_tabEventsBySession\.delete\(`\$\{SESSION_ID\}:\$\{sessionId\}`\)/);
+  assert.match(between(INDEX, "async function _closeSessionTabs(", "\n}\n"), /_tabEventsBySession\.delete\(key\)/);
 });
 
 test("a close reaches only its own session's next result, which forgets the tab", () => {
   const untracked = [];
   const api = Function(
     "SESSION_ID", "currentSessionId", "_receiptToken", "_untrackClosedTab",
-    `${between(INDEX, "const _tabEventsBySession = new Map();", "// safari_snapshot diff mode.")}
+    `${between(INDEX, "const _tabEventsBySession = new Map();", "function buildServer() {")}
      return { _queueTabEvents, _withTabEvents };`
   )(
     "daemon", () => "s1",

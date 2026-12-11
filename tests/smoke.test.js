@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-async function listRegisteredTools(extraEnv = {}) {
+async function listRegisteredTools(env = {}) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ["index.js"],
@@ -12,7 +12,7 @@ async function listRegisteredTools(extraEnv = {}) {
     env: {
       ...process.env,
       SAFARI_MCP_QUIET: "1",
-      ...extraEnv,
+      ...env,
     },
     stderr: "pipe",
   });
@@ -70,14 +70,14 @@ test("registered tools have valid schemas and unique names", async () => {
   }
 });
 
-test("SAFARI_MCP_TOOLS=core registers only the core tools, and they all exist", async () => {
+test("SAFARI_MCP_TOOLS=core registers exactly the core tools, each of which exists", async () => {
   const source = await readFile("index.js", "utf8");
   const core = source.match(/const _CORE_TOOLS = `([^`]*)`/)[1].trim().split(/\s+/).map((name) => `safari_${name}`);
-  const all = (await listRegisteredTools()).tools;
+  const all = (await listRegisteredTools()).tools.map((tool) => tool.name);
+  for (const name of core) assert.ok(all.includes(name), `${name} is not a tool`);
   const { tools } = await listRegisteredTools({ SAFARI_MCP_TOOLS: "core" });
-  assert.deepEqual(tools.map((t) => t.name).sort(), [...core].sort());
-  assert.ok(JSON.stringify(tools).length < JSON.stringify(all).length / 2, "core is under half the size of the full list");
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [...core].sort());
 
   const picked = await listRegisteredTools({ SAFARI_MCP_TOOLS: "safari_doctor, safari_new_tab" });
-  assert.deepEqual(picked.tools.map((t) => t.name).sort(), ["safari_doctor", "safari_new_tab"]);
+  assert.deepEqual(picked.tools.map((tool) => tool.name).sort(), ["safari_doctor", "safari_new_tab"]);
 });

@@ -14,6 +14,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/safari-mcp)](https://www.npmjs.com/package/safari-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![macOS](https://img.shields.io/badge/macOS-only-blue)](https://www.apple.com/macos/)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/achiya-automation/safari-mcp/badge)](https://scorecard.dev/viewer/?uri=github.com/achiya-automation/safari-mcp)
 
 [Install in VS Code](vscode:mcp/install?%7B%22safari-mcp%22%3A%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22safari-mcp%22%5D%7D%7D) ·
 [VS Code Insiders](https://insiders.vscode.dev/redirect?url=vscode-insiders:mcp/install?%7B%22safari-mcp%22%3A%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22safari-mcp%22%5D%7D%7D) ·
@@ -312,6 +313,8 @@ The recommended pattern for AI agents using Safari MCP:
 
 > **Tip:** Start with `safari_snapshot` to get element refs, then use refs for precise targeting. This is faster and more reliable than CSS selectors.
 
+After a click or a fill, `safari_snapshot` with `diff: true` returns only the lines that changed since that tab's previous snapshot: `+` lines are new and carry fresh refs, `-` lines are gone. The first call for a tab returns the full snapshot.
+
 ---
 
 ## Running several agents at once
@@ -339,6 +342,23 @@ Two properties make this safe rather than merely tidy:
   Tab tracking lost — refusing to fall back to "current tab of window"
   (would target the user's active tab). Call safari_new_tab to reopen.
   ```
+
+### Requiring a token
+
+The daemon listens on loopback only and rejects requests whose `Host` or `Origin` is not loopback, so other machines and web pages cannot reach it. Any process on your Mac still can, and every tool runs in your logged-in Safari. To close that, give the daemon a bearer token:
+
+```bash
+openssl rand -hex 32 > ~/.config/safari-mcp-token && chmod 600 ~/.config/safari-mcp-token
+SAFARI_MCP_HTTP=1 SAFARI_MCP_HTTP_TOKEN_FILE=~/.config/safari-mcp-token npx safari-mcp
+```
+
+Every request must then carry the token, and anything else gets `401`:
+
+```json
+{ "mcpServers": { "safari-mcp": { "type": "http", "url": "http://127.0.0.1:9225/mcp", "headers": { "Authorization": "Bearer <token>" } } } }
+```
+
+`SAFARI_MCP_HTTP_TOKEN` takes the token itself instead of a file. A token file that is missing or empty stops the daemon at startup rather than leaving the port open. The token keeps out processes that cannot read it, such as sandboxed apps and other user accounts; a process running as you can read the file.
 
 This also drops process count sharply: ~17 node processes for 17 concurrent sessions becomes 1.
 
@@ -385,13 +405,15 @@ Agent tabs open in a window of their own, created in the background at 1440×900
 |----------|---------|--------------|
 | `SAFARI_MCP_HTTP` | off | Run one shared HTTP daemon instead of a process per client (see above). |
 | `SAFARI_MCP_HTTP_PORT` | `9225` | Port for that daemon. |
-| `SAFARI_MCP_SESSION_IDLE_MIN` | `30` | In HTTP mode, end a session idle this many minutes and close the tabs it opened (they also close on the session's DELETE). `0` = never. |
+| `SAFARI_MCP_SESSION_IDLE_MIN` | unset | In HTTP mode, end a session idle this many minutes and close the tabs it opened (they also close on the session's DELETE). Unset or `0` = never. |
+| `SAFARI_MCP_HTTP_TOKEN` | unset | Require `Authorization: Bearer <token>` on every request to that daemon. Unset = no authentication. |
+| `SAFARI_MCP_HTTP_TOKEN_FILE` | unset | Read that token from a file instead, so a launchd plist or shell profile need not contain it. Takes precedence over `SAFARI_MCP_HTTP_TOKEN`. |
 | `SAFARI_PROFILE` | unset | Bind sessions to a named Safari profile. Unset = your ordinary windows. |
 | `SAFARI_MCP_ALLOW_USER_TABS` | off | Let `safari_switch_tab` adopt a tab **you** already had open, instead of refusing it (see below). |
 | `SAFARI_MCP_REQUIRE_EXTENSION` | off | Refuse to open a tab when the extension cannot, instead of opening it through AppleScript in your front window. For setups that rely on the extension's agent window. Ignored with `SAFARI_PROFILE`. |
 | `MCP_MAX_TABS` | `6` | Tabs one session may keep open. Opening one more closes that session's oldest tab, and `safari_new_tab` names it in `evictedTab` (its receipt). |
 | `SAFARI_MCP_RAISE_ON_NAVIGATE` | off | Let navigation bring Safari to the front, and stop the focus guard from putting your previous app back. |
-| `SAFARI_MCP_TOOLS` | all | `core` registers only the 31 everyday tools (about 5.5k tokens of definitions instead of 14k), or give a comma list of tool names. For clients that load every tool definition up front. |
+| `SAFARI_MCP_TOOLS` | all | `core` registers only the everyday tools (tabs, navigation, snapshot, reading, clicks, forms, evaluate, console, network, doctor), or give a comma list of tool names. For clients that load every tool definition up front. |
 | `SAFARI_MCP_SCREENSHOT_MAX_WIDTH` | `1280` | Downscale every `safari_screenshot` to this pixel width (Retina captures are 2× the viewport). `0` = full resolution. Per-call `maxWidth` overrides it. |
 | `SAFARI_MCP_KEEPALIVE_TAB` | off | Keep one daemon-served page open in the profile window so Safari never parks the extension worker between commands. |
 | `SAFARI_MCP_OPEN_WINDOW_CMD` | unset | Command run with the profile name when the profile window is absent (e.g. after a reboot). Must open the window without focusing Safari. |
@@ -617,6 +639,8 @@ Safari MCP runs locally on your Mac with minimal attack surface:
 | Permissions | macOS system permissions required (Screen Recording for screenshots) |
 | Data | No telemetry, no analytics, no data sent anywhere |
 | Extension | Communicates only with the local profile bridges (`localhost:9224/9228/9232/9236`), validated by Safari |
+| Pairing | The bridge token never leaves your Mac and is not in the app. `npx safari-mcp pair` prints a one-time 8-character code (10 minutes, 5 tries); the bridge hands its token only to an extension origin that presents it |
+| Form secrets | Read tools never return what a password, one-time-code or card field holds (`type="password"`, or `autocomplete` of `current-password`, `new-password`, `one-time-code` or `cc-*`). They report `[redacted N chars]` instead |
 | Code | Fully open source (MIT) — audit every line |
 
 ---
@@ -739,15 +763,30 @@ The Safari MCP Extension is **optional but recommended**. Without it, ~80% of fu
 
 ### Installing the Extension
 
-The extension requires a one-time build with Xcode (free, included with macOS).
+No Xcode needed. The app is signed with a Developer ID and notarized by Apple.
 
-> **Note for npm users:** The `xcode/` directory is not included in the npm package.
-> Clone the [GitHub repository](https://github.com/achiya-automation/safari-mcp) to build from source.
+1. **Download** [`Safari-MCP.app.zip`](https://github.com/achiya-automation/safari-mcp/releases/latest/download/Safari-MCP.app.zip) from the latest release, unzip it, and move **Safari MCP.app** to `/Applications`.
+2. **Open the app once.** That registers the extension with Safari. Click **Quit and Open Safari Settings…**.
+3. **Turn it on** in Safari → Settings → Extensions → **Safari MCP Bridge**. When Safari asks, allow it on every website: it needs page access to run commands, and it talks only to the local bridge. If you use Safari profiles, turn it on in each profile you automate (Settings → Profiles → *profile* → Extensions).
+4. **Pair it.** With your MCP client running (it starts safari-mcp), run:
 
-**Prerequisites:** Xcode (install from App Store — free)
+   ```bash
+   npx safari-mcp pair
+   ```
+
+   Click the Safari MCP button in Safari's toolbar, enter the code, and click **Pair**. The badge changes from **PAIR** to **ON**. A code works once and expires after 10 minutes. Each Safari profile pairs once, so run the command again for the next profile.
+
+To update, download the new zip when a release says the extension changed and replace the app. The pairing stays.
+
+The extension connects to the first local bridge whose declared Safari profile matches its own. The default bridge ports are `9224`, `9228`, `9232`, and `9236`; a single-profile setup normally uses `9224`.
+
+<details>
+<summary><b>Building the extension from source (contributors)</b></summary>
+
+A build from source needs Xcode (free in the App Store). The npm package does not include the `xcode/` directory, so clone the repository:
 
 ```bash
-# 1. Clone the repo (the npm package does not include the Xcode project)
+# 1. Clone the repo
 git clone https://github.com/achiya-automation/safari-mcp.git
 cd safari-mcp
 
@@ -770,6 +809,8 @@ codesign --sign - --force --identifier com.achiya-automation.safari-mcp \
 open "$APP_PATH"
 ```
 
+A local build embeds this Mac's bridge token (`~/.safari-mcp-bridge-token`) as a private resource, so it connects without pairing. Pairing still works on a local build and takes precedence over the built-in token.
+
 > **Do not ad-hoc re-sign `Safari MCP.app` with `codesign --deep --sign -`.** That replaces the Apple Development identity on the wrapper and embedded extension; current Safari can then silently disable or mark the extension as removed. If a previous build was ad-hoc signed, run the `clean build` command above again.
 
 Alternatively, open `xcode/Safari MCP/Safari MCP.xcodeproj` directly in Xcode, select your Apple ID under Signing & Capabilities, and click Run. A free personal Apple Developer account is sufficient for local use.
@@ -779,12 +820,15 @@ Then in Safari:
 2. Safari → Settings → Developer → **Allow unsigned extensions** (required each Safari restart)
 3. Safari → Settings → Extensions → enable **Safari MCP Bridge**
 
-The extension connects automatically to the first local bridge whose declared Safari profile matches its own. The default bridge ports are `9224`, `9228`, `9232`, and `9236`; a single-profile setup normally uses `9224`.
+> **Note:** "Allow unsigned extensions" resets every time Safari restarts. You'll need to re-enable it in Safari → Settings → Developer after each restart. The extension itself stays installed. The downloaded, notarized app does not need this setting.
 
-> **Note:** "Allow unsigned extensions" resets every time Safari restarts. You'll need to re-enable it in Safari → Settings → Developer after each restart. The extension itself stays installed.
+Maintainers publish the downloadable app with `scripts/release-app.sh`, which archives without a bridge token, exports with a Developer ID, notarizes, staples, and attaches `Safari-MCP.app.zip` to the GitHub release.
+
+</details>
 
 **Toolbar icon status:**
 - **ON** — connected to MCP server
+- **PAIR** — not paired yet, or the bridge no longer accepts its pairing: run `npx safari-mcp pair` and enter the code in the popup
 - **OFF** — manually disabled via popup
 - *(no badge)* — server not running, will auto-reconnect
 
@@ -835,12 +879,16 @@ That call registers the Terminal app in the Automation database and then trigger
 
 | Issue | Fix |
 |-------|-----|
+| Safari MCP won't start / the MCP client shows it as failed | Run the `safari_doctor` MCP tool (the `safari-mcp` CLI does not support `--doctor`). Check that `node --version` is 20 or newer. If the doctor warns that its Node path no longer exists, restart the server with the current Node binary and re-grant permissions to that binary if macOS asks. |
+| `safari_switch_tab` or screenshots stop working despite permissions | Run `safari_doctor`. For screenshots, grant Screen & System Audio Recording to the parent IDE/Terminal that launched the MCP server, or to the `node` binary when it runs as a LaunchAgent; fully quit and reopen the host after changing the grant. For Apple Events/tab switching, grant Automation → Safari to that host. After updating safari-mcp, re-issue the Automation grant using the `osascript` command above. |
 | "AppleScript error" | Enable "Allow JavaScript from Apple Events" in Safari → Settings → Developer |
 | "Not authorized to send Apple events to Safari" | Grant Automation → Safari to your IDE (see above) |
 | "Not authorized" after `npm update` | Updating changes the binary's cdhash — macOS silently revokes Automation permission. Re-run the `osascript` one-liner above to re-grant it |
 | `safari_native_click` reports success but page doesn't react | Add `safari-helper` to **System Settings → Privacy & Security → Accessibility** (see [Granting Accessibility](#granting-accessibility-to-safari-helper-required-for-safari_native_) above). Confirm by attaching a `click` listener with `{capture:true}` in the page console — without the grant, no `isTrusted: true` event fires |
 | Screenshots empty | Grant Screen & System Audio Recording to Terminal/VS Code — or, when safari-mcp runs as a LaunchAgent, to the `node` binary itself (a Homebrew node upgrade changes its path, so re-grant after upgrading). `safari_doctor` names the exact binary |
 | Extension missing after enabling "Allow unsigned extensions" (macOS 27) | Known macOS 27.0 issue (183044008): with the setting on, rebuild the extension app (see [Installing the Extension](#installing-the-extension)) and it appears |
+| Popup says **Not paired** or **Pairing needed** | Run `npx safari-mcp pair` while your MCP client is running and enter the code in the popup. "Pairing needed" means the bridge's token changed since the last pairing (for example, `~/.safari-mcp-bridge-token` was deleted) |
+| Popup says the server is **too old to pair** | Your MCP client runs a safari-mcp from before pairing existed. Update it (`npx safari-mcp@latest`) and restart the client |
 | Tab not found | Call `safari_list_tabs` to refresh tab indices |
 | Hebrew keyboard issues | All typing uses JS events — immune to keyboard layout |
 | HTTPS blocked | `safari_navigate` auto-tries HTTPS first, falls back to HTTP |

@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { jpegSize } from "./image-size.js";
 import { isOpRef, resolveOpRefs, scrubSecrets } from "./op-secrets.js";
+import { diffSnapshots, lastSnapshots as _lastSnapshots } from "./snapshot-diff.js";
 import { createSafariSessionHintReader } from "./safari-session-hint.js";
 import { createStaleWorkerPolicy, leaseBuildVerdict, LEASE_BUILD_PREFERENCE_MS, HOME_CONTEXT_ALIVE_MS } from "./worker-upgrade.js";
 import {
@@ -42,6 +43,8 @@ import {
 } from "./worker-ledger.js";
 import { Socket } from "node:net";
 import { ignoreTypeOfServiceEinval } from "./node-compat.js";
+import { consumePairingCode } from "./pairing.js";
+import { redactFieldValues, redactReadPage } from "./sensitive-fields.js";
 
 // Before the first fetch: a secondary's /proxy-check to a primary that just went away
 // must reject, not end the process (#140).
@@ -64,9 +67,10 @@ function _getProxyToken() {
 }
 const PROXY_TOKEN = _getProxyToken();
 
-// The Safari extension bridge uses a separate per-install secret. The signed
-// extension bundle receives the same value as a private resource at build time;
-// it never travels in a URL or page state. Keeping this separate from the proxy
+// The Safari extension bridge uses a separate per-install secret. A locally built
+// extension receives the same value as a private resource at build time; a downloaded
+// one gets it once through POST /pair. It never travels in a URL or page state, and is
+// never logged. Keeping this separate from the proxy
 // token prevents a compromised extension transport from authenticating as a
 // secondary MCP process.
 const BRIDGE_TOKEN_FILE = join(homedir(), ".safari-mcp-bridge-token");
@@ -255,20 +259,22 @@ async function _evictOldestTab(sessionId) {
   return null;
 }
 
-// Close every tab an HTTP session opened once the session ends (its DELETE, or transport.js
-// reaping it idle). Without this a finished Claude session's tabs stayed open until the daemon
-// restarted, up to MAX_TABS per session, and piled up across sessions. A failed close keeps
-// the tab tracked, so the shutdown cleanup and the memory sweep still see it.
+// An HTTP session that ended (its DELETE, or the opt-in idle reaper in transport.js) closes the
+// tabs it opened. They used to stay open until the daemon restarted, up to MAX_TABS for every
+// finished session. A tab whose close failed stays tracked, so shutdown and the memory sweep
+// still see it. Idea from PR #202 by @fahadjibransheikh.
 async function _closeSessionTabs(sessionId) {
+  const key = `${SESSION_ID}:${sessionId}`;
+  _activeReceipts.delete(key);
   let closed = 0;
-  for (const [key, info] of _sessionTabs(`${SESSION_ID}:${sessionId}`)) {
+  for (const [tabKey, info] of _sessionTabs(key)) {
     const outcome = await _oneCloseAtATime(() => _closeTrackedTab(info));
     if (outcome === "failed") continue;
-    _untrackTab(key);
+    _untrackTab(tabKey);
     if (outcome === "closed") closed++;
   }
   if (closed) console.error(`[Safari MCP] Session ${sessionId.slice(0, 8)} ended — closed its ${closed} tab(s)`);
-  _tabEventsBySession.delete(`${SESSION_ID}:${sessionId}`);
+  _tabEventsBySession.delete(key);
 }
 
 // What safari_new_tab tells the caller about the tab the cap closed. The receipt is how the
@@ -1138,6 +1144,41 @@ try {
       return;
     }
 
+    // POST /pair — `safari-mcp pair` printed a one-time code; the extension's popup trades
+    // it here for the bridge token, so a downloaded app needs none built in. Unlike the
+    // routes below, a missing Origin is refused too: only an extension page may ask, and a
+    // web page cannot send an extension origin. The token goes only into this response body.
+    if (req.method === "POST" && req.url === "/pair") {
+      if (!_isExtensionSchemeOrigin(origin)) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      let body = "";
+      let bodyTooLarge = false;
+      req.on("data", (chunk) => {
+        if (bodyTooLarge) return;
+        body += chunk;
+        if (body.length > 1024) { bodyTooLarge = true; res.writeHead(413); res.end(); req.destroy(); }
+      });
+      req.on("end", () => {
+        if (bodyTooLarge) return;
+        let code = "";
+        try { code = String(JSON.parse(body)?.code ?? ""); } catch {}
+        const verdict = consumePairingCode(code);
+        const reply = {
+          ok: [200, { token: BRIDGE_TOKEN }],
+          invalid: [401, { error: "That pairing code is not valid. Check it, or run npx safari-mcp pair for a new one." }],
+          missing: [401, { error: "No pairing code is waiting. Run npx safari-mcp pair first." }],
+          expired: [410, { error: "That pairing code has expired. Run npx safari-mcp pair for a new one." }],
+        }[verdict];
+        if (verdict === "ok") console.error("[Safari MCP] A Safari extension paired with this bridge.");
+        res.writeHead(reply[0], { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(reply[1]));
+      });
+      return;
+    }
+
     // Every Safari-extension HTTP endpoint is authenticated in addition to its
     // CORS check. Origin alone is not authority: another extension has its own
     // extension-scheme origin, and a local process can forge or omit Origin.
@@ -1158,8 +1199,9 @@ try {
         _rejectedWorkerIdsLogged.add(rejectedId);
         console.error(
           `[Safari MCP] ⚠️ Extension worker ${rejectedId.slice(0, 8)} rejected (401) on ${req.method} ${req.url.split("?")[0]}: ` +
-          `its bridge token does not match extension/bridge-auth-token as this host read it — a worker started ` +
-          `before the app was rebuilt, or two checkouts with different tokens. Relaunch Safari (or reinstall the app).`
+          `its bridge token does not match ~/.safari-mcp-bridge-token as this host read it — a worker started ` +
+          `before the app was rebuilt, two checkouts with different tokens, or a pairing older than the token file. ` +
+          `Pair again (npx safari-mcp pair) or relaunch Safari (or reinstall the app).`
         );
       }
       res.writeHead(401);
@@ -1200,6 +1242,16 @@ try {
       } else {
         // Long-poll: wait up to 5 seconds for a command; _wakeHttpPolls() runs check().
         const check = () => {
+          // Dropped with no successor (the stale timer after the Mac slept, a wedged-worker
+          // drop): the worker must reconnect, same as the gate above. A 423 here tells it a
+          // replacement verified, so it went dormant for good while its own profile's pages
+          // kept it alive (26.10.26: a profile lost its extension overnight).
+          if (!_activeHttpWorkerId) {
+            done();
+            res.writeHead(409);
+            res.end("Worker reconnect required");
+            return;
+          }
           if (pollingWorkerId !== _activeHttpWorkerId) {
             done();
             res.writeHead(423);
@@ -1790,8 +1842,14 @@ async function _thermalGate(type) {
 }
 
 function sendToExtension(type, payload = {}, timeoutMs = 30000) {
-  if (!_THERMAL_FILE || _THERMAL_FREE.has(type)) return _sendToExtension(type, payload, timeoutMs);
-  return _thermalGate(type).then(() => _sendToExtension(type, payload, timeoutMs));
+  const reply = !_THERMAL_FILE || _THERMAL_FREE.has(type)
+    ? _sendToExtension(type, payload, timeoutMs)
+    : _thermalGate(type).then(() => _sendToExtension(type, payload, timeoutMs));
+  // A password, one-time-code or card field is reported masked even by an extension built
+  // before its page functions masked them (an installed app updates later than this server).
+  return reply.then((result) => type === "read_page" && payload.selector
+    ? redactReadPage(result, () => _sendToExtension("get_element", payload, timeoutMs))
+    : redactFieldValues(type, result));
 }
 
 function _sendToExtension(type, payload = {}, timeoutMs = 30000) {
@@ -2475,7 +2533,7 @@ async function _runExtensionBatchAction(action, args = {}) {
 
     case "pressKey":
       return await extensionOrFallback(
-        "press_key", { key: args.key, modifiers: args.modifiers },
+        "press_key", { key: safari.domKeyName(args.key), modifiers: args.modifiers },
         () => safari.pressKey(args)
       );
 
@@ -2598,11 +2656,23 @@ async function extensionOrFallback(extensionType, extensionPayload, fallbackFn) 
   if (_preferAppleScript && (!_extensionConnected || !_profileExtensionVerified)) {
     await _waitForVerifiedProfileExtension(30000);
   }
+  // Without a named profile a new tab gets a shorter grace. Safari suspends the worker now
+  // and then, and an AppleScript tab opened in that gap has no receipt, which the extension
+  // refuses once it is back. So when the extension served this daemon in the last two minutes,
+  // wait up to ~10 s (one proxy primary check) for it; a daemon that never had it, or lost it
+  // long ago, falls back at once. The timestamp lives on this function so the guard stays
+  // self-contained. Idea and diagnosis from PR #190 by @kad-xyz.
+  if (!_preferAppleScript && extensionType === "new_tab" && !_extensionConnected &&
+      Date.now() - (extensionOrFallback.servedAt || 0) < 120000) {
+    const deadline = Date.now() + 10500;
+    while (!_extensionConnected && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 250));
+  }
 
   // ========== FOCUS PRESERVATION ==========
   // Safari AppleScript/extension can steal focus (bring Safari window to front).
   // Save the frontmost app before the operation and restore it after if Safari stole focus.
   // Set focusGuard flag so inner osascript/runJSLarge calls skip their own focus logic.
+  const opStart = Date.now();
   const savedApp = _preferAppleScript ? null : await safari.saveFrontmostApp();
   safari.setFocusGuard(true);
 
@@ -2699,6 +2769,7 @@ async function extensionOrFallback(extensionType, extensionPayload, fallbackFn) 
         console.error(`[Safari MCP] ${extensionType} extension failed: ${err.message} — falling back to AppleScript`);
       }
     }
+    if (usedExtension) extensionOrFallback.servedAt = Date.now();
     if (!usedExtension) {
       if (_preferAppleScript) {
         // The extension answered here, so naming it unavailable sent callers after a bridge
@@ -2740,7 +2811,7 @@ async function extensionOrFallback(extensionType, extensionPayload, fallbackFn) 
     // then yanks Safari out from under them (the "VS Code jumps in front while I work
     // in Safari" bug), and the HID-idle guard can't catch it because a user who is
     // reading (not typing) looks idle. So skip restore entirely for extension ops.
-    if (!usedExtension && savedApp) await safari.restoreFocusIfStolen(savedApp);
+    if (!usedExtension && savedApp) await safari.restoreFocusIfStolen(savedApp, opStart);
   }
 
   return result;
@@ -2779,6 +2850,22 @@ safari.setExtensionTabMarker(async (marker) => {
   }
 });
 
+// SAFARI_MCP_TOOLS (idea from PR #204 by @fahadjibransheikh): "core" registers the everyday tools
+// below, or give a comma list of tool names, "core" allowed among them. Unset or "all" registers
+// every tool. A client that loads every definition up front pays for all of them on each turn.
+const _CORE_TOOLS = `
+  new_tab close_tab list_tabs switch_tab wait_for_new_tab navigate navigate_and_read go_back
+  reload snapshot read_page screenshot get_element extract_links click click_and_wait
+  fill fill_form type_text press_key select_option scroll hover upload_file
+  handle_dialog wait_for evaluate run_script get_console network doctor
+`.trim().split(/\s+/).map((name) => `safari_${name}`);
+function _toolsToRegister(spec) {
+  const names = String(spec || "").split(",").map((name) => name.trim()).filter(Boolean);
+  if (!names.length || names.includes("all")) return null;
+  return new Set(names.flatMap((name) => (name === "core" ? _CORE_TOOLS : [name])));
+}
+const _registeredTools = _toolsToRegister(process.env.SAFARI_MCP_TOOLS);
+
 // Read version from package.json to avoid hardcoded mismatch
 const _pkgVersion = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')).version;
 // Factory so each MCP session (in HTTP mode) gets its own McpServer — McpServer is single-connection.
@@ -2814,61 +2901,6 @@ function _withTabEvents(result) {
   return { ...result, content: [...result.content, { type: "text", text: `Tab events: ${closed.join("; ")}.` }] };
 }
 
-// safari_snapshot diff mode. A snapshot is cut into lines at line breaks and before block
-// tags, and lines are compared without their refs (_normalizeRefs). Added lines keep their
-// new refs; removed ones are shown without refs, which are dead.
-const _lastSnapshots = new Map();
-function _rememberSnapshot(key, text) {
-  _lastSnapshots.delete(key);
-  _lastSnapshots.set(key, text);
-  if (_lastSnapshots.size > 50) _lastSnapshots.delete(_lastSnapshots.keys().next().value);
-}
-function _snapshotLines(text) {
-  return String(text)
-    .split(/\n|(?=<(?:li|p|h[1-6]|form|section|article|nav|header|footer|main|aside|dialog|ul|ol|button|label|tr)\b)/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-// Refs are numbered in page order, so one inserted element renumbers every ref after it:
-// lines compare without them. ref="3_12" (extension) and ref=3_12 (AppleScript).
-const _normalizeRefs = (line) => line.replace(/ ?\bref=("[^"]*"|\S+)/g, "").trim();
-function _snapshotDiff(previous, current) {
-  const before = new Map();
-  for (const line of _snapshotLines(previous)) {
-    const k = _normalizeRefs(line);
-    before.set(k, (before.get(k) || 0) + 1);
-  }
-  const added = [];
-  for (const line of _snapshotLines(current)) {
-    const k = _normalizeRefs(line);
-    const n = before.get(k) || 0;
-    if (n) before.set(k, n - 1);
-    else added.push(`+ ${line}`);
-  }
-  const removed = [];
-  for (const [k, n] of before) for (let i = 0; i < n; i++) removed.push(`- ${k}`);
-  if (!added.length && !removed.length) return "No changes since the previous snapshot.";
-  const shown = removed.slice(0, 50);
-  if (removed.length > shown.length) shown.push(`- … ${removed.length - shown.length} more removed lines`);
-  return `Changes since the previous snapshot (${added.length} added, ${removed.length} removed):\n${[...added, ...shown].join("\n")}`;
-}
-
-// SAFARI_MCP_TOOLS: "core" (the everyday tools below) or a comma list of tool names,
-// unset = all of them. A client that loads every tool definition up front pays about 15k
-// tokens for the full set; "core" is roughly a third of that.
-const _CORE_TOOLS = `
-  new_tab close_tab list_tabs switch_tab wait_for_new_tab navigate navigate_and_read go_back
-  reload snapshot read_page screenshot get_element extract_links click click_and_wait
-  fill fill_form type_text press_key select_option scroll hover upload_file
-  handle_dialog wait_for evaluate run_script get_console network doctor
-`.trim().split(/\s+/).map((name) => `safari_${name}`); // bare names: tests find handlers by their quoted names
-function _enabledTools(spec) {
-  const names = String(spec || "").split(",").map((name) => name.trim()).filter(Boolean);
-  if (!names.length || names.includes("all")) return null;
-  return new Set(names.flatMap((name) => name === "core" ? _CORE_TOOLS : [name]));
-}
-const _ENABLED_TOOLS = _enabledTools(process.env.SAFARI_MCP_TOOLS);
-
 function buildServer() {
 const server = new McpServer({
   name: "safari-mcp",
@@ -2876,10 +2908,10 @@ const server = new McpServer({
   description: "Safari browser automation - lightweight, keeps logins",
 });
 // Every tool's result carries the session's tab events (_withTabEvents). SAFARI_MCP_TOOLS
-// limits which tools are registered at all (_ENABLED_TOOLS).
+// limits which tools are registered at all (_registeredTools).
 const _registerTool = server.tool.bind(server);
 server.tool = (...args) => {
-  if (_ENABLED_TOOLS && !_ENABLED_TOOLS.has(args[0])) return undefined;
+  if (_registeredTools && !_registeredTools.has(args[0])) return undefined;
   const handler = args.pop();
   return _registerTool(...args, async (...callArgs) => _withTabEvents(await handler(...callArgs)));
 };
@@ -2984,22 +3016,23 @@ server.tool(
   "PREFERRED way to see page state. Returns accessibility tree with ref IDs for every interactive element. Use refs with click/fill/type instead of CSS selectors. Workflow: snapshot → see refs → click({ref:'0_5'}). PREFER THIS over safari_screenshot (cheaper, structured text vs heavy image) and over safari_read_page (includes interactive refs). Use safari_screenshot only when you need to see visual layout/styling.",
   {
     selector: z.string().optional().describe("CSS selector for subtree (default: full page)"),
-    receipt: z.string().optional().describe("Receipt from safari_new_tab; pins the call to that tab"),
-    diff: z.boolean().optional().describe("Return only the lines that changed since this tab's previous snapshot (+ added, - removed); far smaller after a click or a fill"),
+    receipt: z.string().optional().describe("Tab receipt from safari_new_tab — pins this call to that tab (survives reconnects/subagents)"),
+    diff: z.boolean().optional().describe("Return only the lines that changed since this tab's previous snapshot (+ added, with fresh refs; - removed). Much smaller after a click or a fill"),
   },
   async (args) => {
     const gen = safari.getNextSnapshotGen();
-    const key = `${_receiptSessionKey()}|${_receiptToken(args.receipt) || _getActiveReceipt() || ""}|${args.selector || ""}`;
+    // Read before the call: a reply can make another tab the session's current one.
+    const tab = _receiptToken(args.receipt) || _getActiveReceipt() || "";
     const result = await extensionOrFallback(
       "snapshot", { selector: args.selector, gen, ..._explicitReceipt(args) },
       () => safari.takeSnapshot({ ...args, _gen: gen })
     );
     if (typeof result !== "string") return textResult(result);
-    const previous = _lastSnapshots.get(key);
-    _rememberSnapshot(key, result);
+    // Every snapshot is remembered, so the first diff:true after a plain snapshot has a base.
+    const previous = _lastSnapshots.swap(`${_receiptSessionKey()}|${tab}|${args.selector || ""}`, result);
     if (!args.diff) return textResult(result);
-    if (previous === undefined) return textResult(`(No earlier snapshot of this tab to compare with: full snapshot.)\n${result}`);
-    return textResult(_snapshotDiff(previous, result));
+    if (previous === undefined) return textResult(`(No earlier snapshot of this tab to compare with, so this is the full snapshot.)\n${result}`);
+    return textResult(diffSnapshots(previous, result));
   }
 );
 
@@ -3129,8 +3162,9 @@ server.tool(
 
 server.tool(
   "safari_native_click",
-  "OS-level mouse click via macOS CGEvent — produces isTrusted: true events that pass WAF/bot detection (G2, Cloudflare, etc.). Use when regular safari_click fails with 405/403 errors or form submissions are blocked. Trade-off: physically moves the mouse cursor and requires Safari window to be visible. Use ref (from snapshot), selector, text, or x/y. When using ref, always take a FRESH safari_snapshot first.",
+  "Real click performed by WebKit through the macOS accessibility tree — mousedown/mouseup/click arrive with isTrusted: true, so WAF/bot-gated and isTrusted-checking handlers accept it (G2, Cloudflare, Google editors). Runs in the background: Safari is never activated, no window is raised and the mouse does not move. Use when regular safari_click has no effect or is rejected. Use ref (from snapshot), selector, text, or x/y. When using ref, always take a FRESH safari_snapshot first. Needs an unlocked screen.",
   {
+    receipt: z.string().optional().describe("Tab receipt from safari_new_tab — pins this call to that tab (survives reconnects/subagents)"),
     ref: z.string().optional().describe("Ref ID from safari_snapshot (e.g. '0_5')"),
     selector: z.string().optional().describe("CSS selector"),
     text: z.string().optional().describe("Visible text to find and click"),
@@ -3142,7 +3176,7 @@ server.tool(
     // Native click always uses AppleScript path (no extension) — it needs OS-level access.
     // Bypasses extensionOrFallback, so assert tab-ownership explicitly — an OS-level click
     // on the user's front window would otherwise slip past the safety guard.
-    _assertTabOwnership("native_click");
+    _assertTabOwnership("native_click", _explicitReceipt(args));
     // A profile can hold SEVERAL windows (measured: four "אוטומציות" at once), and the
     // AppleScript side picks the first by name — so coordinates were computed against
     // one window and the event delivered to another, a silent no-op. The extension is
@@ -3178,6 +3212,7 @@ server.tool(
   "safari_native_hover",
   "OS-level mouse hover via macOS CGEvent — moves the real cursor to an element to trigger native :hover / mouseenter handlers. Use for obfuscated UIs where JS-dispatched mouseenter isn't enough, like Discord server sidebars (tooltips only appear on real hover) or portal-rendered tooltips. After hover, call safari_wait_for or safari_evaluate to read the tooltip. Dwells for dwellMs to let tooltips render, then restores the original cursor position by default. Requires Safari window to be visible.",
   {
+    receipt: z.string().optional().describe("Tab receipt from safari_new_tab — pins this call to that tab (survives reconnects/subagents)"),
     ref: z.string().optional().describe("Ref ID from safari_snapshot"),
     selector: z.string().optional().describe("CSS selector"),
     text: z.string().optional().describe("Visible text to find and hover"),
@@ -3187,7 +3222,7 @@ server.tool(
     restoreMouse: z.boolean().optional().default(true).describe("Restore cursor to original position after dwell"),
   },
   async (args) => {
-    _assertTabOwnership("native_hover");
+    _assertTabOwnership("native_hover", _explicitReceipt(args));
     const result = await safari.nativeHover(args);
     return textResult(result);
   }
@@ -3197,11 +3232,12 @@ server.tool(
   "safari_native_keyboard",
   "OS-level keyboard event via macOS CGEvent — sends a real keypress (with optional modifiers) to the Safari window WITHOUT activating Safari or stealing focus. Use when safari_press_key's JS path doesn't reach React trust-gated handlers (Discord ProseMirror Enter, Slack send, virtualized editors). Keys: enter, return, tab, escape, space, delete, backspace, up/down/left/right, home, end, pageup, pagedown, f1-f6, a-z, 0-9 and common punctuation. Modifiers: cmd, shift, alt, ctrl. Produces isTrusted:true events. Never activates Safari — runs entirely in the background.",
   {
+    receipt: z.string().optional().describe("Tab receipt from safari_new_tab — pins this call to that tab (survives reconnects/subagents)"),
     key: z.string().describe("Key name: enter, escape, tab, space, arrow keys, letters, digits, etc."),
     modifiers: z.array(z.string()).optional().default([]).describe("Modifier keys: cmd, shift, alt, ctrl"),
   },
   async (args) => {
-    _assertTabOwnership("native_keyboard");
+    _assertTabOwnership("native_keyboard", _explicitReceipt(args));
     const result = await safari.nativeKeyboard(args);
     return textResult(result);
   }
@@ -3209,14 +3245,15 @@ server.tool(
 
 server.tool(
   "safari_native_type",
-  "Insert text into ANY editor via OS-level clipboard paste (CGEvent Cmd+V targeted to Safari window). Unlike safari_fill which manipulates DOM directly (breaking React/ProseMirror state), this goes through the real paste pipeline — ProseMirror/Slate/Draft.js process the paste event natively and update their internal model. After native_type, pressing Enter (via safari_native_keyboard) will actually submit the form because the framework state matches the DOM. Saves and restores the user's clipboard. No focus stealing. Use for Discord, Slack, and any editor where safari_fill works visually but the content isn't 'really there' when you try to submit.",
+  "Insert text as real input, in the background (Safari is never activated). Inputs and textareas get it through the macOS accessibility tree (isTrusted beforeinput/input, any language, clipboard untouched); rich editors (contenteditable) get a real paste (Cmd+V to the Safari window). Unlike safari_fill which manipulates DOM directly (breaking React/ProseMirror state), this goes through the real paste pipeline — ProseMirror/Slate/Draft.js process the paste event natively and update their internal model. After native_type, pressing Enter (via safari_native_keyboard) will actually submit the form because the framework state matches the DOM. Saves and restores the user's clipboard. No focus stealing. Use for Discord, Slack, and any editor where safari_fill works visually but the content isn't 'really there' when you try to submit.",
   {
+    receipt: z.string().optional().describe("Tab receipt from safari_new_tab — pins this call to that tab (survives reconnects/subagents)"),
     value: z.string().describe("Text to insert via clipboard paste"),
     selector: z.string().optional().describe("CSS selector of the editor element to focus first"),
     ref: z.string().optional().describe("Ref ID from safari_snapshot to focus first"),
   },
   async (args) => {
-    _assertTabOwnership("native_type");
+    _assertTabOwnership("native_type", _explicitReceipt(args));
     const result = await safari.nativeType(args);
     return textResult(result);
   }
@@ -3369,7 +3406,7 @@ server.tool(
   },
   async (args) => {
     const result = await extensionOrFallback(
-      "press_key", { key: args.key, modifiers: args.modifiers, ..._explicitReceipt(args) },
+      "press_key", { key: safari.domKeyName(args.key), modifiers: args.modifiers, ..._explicitReceipt(args) },
       () => safari.pressKey(args)
     );
     return textResult(result);
@@ -3593,9 +3630,20 @@ server.tool(
     if (!viaAppleScript) safari.setActiveTabFromExtension(safeResult?.tabIndex, requestedUrl);
     // The eviction used to be stderr-only, so a session learned about its closed tab from
     // the next "receipt … stale" error. Say it in the response instead.
-    const out = evicted && safeResult && typeof safeResult === "object"
+    let out = evicted && safeResult && typeof safeResult === "object"
       ? { ...safeResult, ..._evictionReport(evicted) }
       : safeResult;
+    // Nothing in an AppleScript tab's result said it had no receipt; the caller learned it
+    // from the next refusal.
+    if (viaAppleScript && out && typeof out === "object" && !out.receipt) {
+      out = {
+        ...out,
+        receipt: null,
+        via: "applescript",
+        note: "The Safari extension was not connected, so AppleScript opened this tab without a receipt. " +
+          "Keep working in it without one, or open a new tab once safari_doctor shows the extension connected.",
+      };
+    }
     return { content: [{ type: "text", text: typeof out === 'string' ? out : JSON.stringify(out) }] };
   }
 );

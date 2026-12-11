@@ -54,6 +54,7 @@ function harness({ hangFirstStorageRead = false } = {}) {
      const _RECONNECT_MAX = 60000;
      const _BRIDGE_RELOAD_HANDOFF_KEY = "reload";
      let _commandExecutionTail = Promise.resolve();
+     const _bridgeAuthToken = async () => "paired"; // connect() stops early on an unpaired extension
      ${sourceBetween("let _connecting = false", "async function pollForCommands(")}
      ${sourceBetween('browser.alarms.create("keepalive"', "// ========== STARTUP")}
      return {

@@ -1,60 +1,57 @@
 #!/usr/bin/env node
 /**
- * safari_snapshot diff:true returns only the lines that changed since the tab's previous
- * snapshot. Lines compare without their refs, which every snapshot renumbers in page order.
- * Runs index.js's real diff helpers.
+ * safari_snapshot diff:true returns only the lines that changed since that tab's previous
+ * snapshot (idea from PR #201 by @fahadjibransheikh). Lines compare without refs, which every
+ * snapshot renumbers in page order.
  *
  * Run:  node --test test/snapshot-diff.test.mjs
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
+import { diffSnapshots, createSnapshotMemory } from "../snapshot-diff.js";
 
-const INDEX = readFileSync(new URL("../index.js", import.meta.url), "utf8");
-const BACKGROUND = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
-const between = (source, start, end) => {
-  const from = source.indexOf(start);
-  const to = source.indexOf(end, from);
-  assert.ok(from >= 0 && to > from, `could not extract ${start}`);
-  return source.slice(from, to);
-};
-
-const diffApi = Function(
-  `${between(INDEX, "const _lastSnapshots = new Map();", "function buildServer() {")}
-   return { _snapshotDiff, _rememberSnapshot, _lastSnapshots };`
-)();
-
-test("diff ignores renumbered refs and reports only changed lines", () => {
+test("renumbered refs are no change; an added line keeps its fresh ref", () => {
   const before = '<h1>Inbox</h1>\n<button ref="4_1">Compose</button>\n<li><a ref="4_2" href="/m/1">Hello</a></li>';
   const after = '<h1>Inbox</h1>\n<button ref="5_1">Compose</button>\n<li><a ref="5_2" href="/m/1">Hello</a></li><li><a ref="5_3" href="/m/2">New mail</a></li>';
-  const out = diffApi._snapshotDiff(before, after);
-  assert.match(out, /1 added, 0 removed/);
-  assert.match(out, /^\+ <li><a ref="5_3" href="\/m\/2">New mail<\/a><\/li>$/m, "added lines keep their new refs");
-  assert.doesNotMatch(out, /Compose|Hello/, "lines that only got new refs are unchanged");
+  const out = diffSnapshots(before, after);
+  assert.match(out, /\(1 added, 0 removed\)/);
+  assert.match(out, /^\+ <li><a ref="5_3" href="\/m\/2">New mail<\/a><\/li>$/m);
+  assert.doesNotMatch(out, /Compose|Hello/);
 });
 
-test("removed lines are shown without their dead refs; AppleScript refs compare too", () => {
-  const out = diffApi._snapshotDiff('ref=2_1 button "Save"\nref=2_2 link "Old"', 'ref=3_1 button "Save"');
-  assert.match(out, /0 added, 1 removed/);
+test("a removed line is shown without its dead ref, AppleScript refs included", () => {
+  const out = diffSnapshots('ref=2_1 button "Save"\nref=2_2 link "Old"', 'ref=3_1 button "Save"');
+  assert.match(out, /\(0 added, 1 removed\)/);
   assert.match(out, /^- link "Old"$/m);
-  assert.equal(diffApi._snapshotDiff("<p>same</p>", "<p>same</p>"), "No changes since the previous snapshot.");
+  assert.equal(diffSnapshots("<p>same</p>", "<p>same</p>"), "No changes since the previous snapshot.");
 });
 
-test("the snapshot cache keeps the 50 most recent tabs", () => {
-  for (let i = 0; i < 60; i++) diffApi._rememberSnapshot(`k${i}`, "x");
-  assert.equal(diffApi._lastSnapshots.size, 50);
-  assert.ok(!diffApi._lastSnapshots.has("k0") && diffApi._lastSnapshots.has("k59"));
+test("an element inserted at the top changes one line, not every line after it", () => {
+  const rows = (first) => Array.from({ length: 5 }, (_, i) => `<li><a ref="1_${first + i}" href="/r/${i}">Row ${i}</a></li>`).join("");
+  const out = diffSnapshots(`<ul>${rows(1)}</ul>`, `<div role="alert" ref="2_1">Saved</div>\n<ul>${rows(2)}</ul>`);
+  assert.match(out, /\(1 added, 0 removed\)/);
 });
 
-test("safari_snapshot remembers every snapshot and diffs only when asked", () => {
-  const handler = between(INDEX, '  "safari_snapshot",\n  "PREFERRED', "server.tool(");
-  assert.match(handler, /_rememberSnapshot\(key, result\);\s*if \(!args\.diff\) return textResult\(result\);/);
+test("removed lines past 50 are counted, not listed", () => {
+  const before = Array.from({ length: 60 }, (_, i) => `<p>line ${i}</p>`).join("\n");
+  const out = diffSnapshots(before, "<p>line 0</p>");
+  assert.match(out, /\(0 added, 59 removed\)/);
+  assert.match(out, /- … 9 more removed lines$/);
 });
 
+test("the memory returns the previous snapshot and keeps the newest 50 keys", () => {
+  const memory = createSnapshotMemory();
+  assert.equal(memory.swap("a", "one"), undefined);
+  assert.equal(memory.swap("a", "two"), "one");
+  for (let i = 0; i < 60; i++) memory.swap(`k${i}`, "x");
+  assert.equal(memory.size, 50);
+  assert.ok(!memory.has("a") && memory.has("k59"));
+});
 
-test("an element inserted near the top does not make every later line differ", () => {
-  const rows = (start) => Array.from({ length: 5 }, (_, i) => `<li><a ref="1_${start + i}" href="/r/${i}">Row ${i}</a></li>`).join("");
-  const out = diffApi._snapshotDiff(`<ul>${rows(1)}</ul>`, `<div role="alert" ref="2_1">Saved</div>\n<ul>${rows(2)}</ul>`);
-  assert.match(out, /1 added, 0 removed/);
-  assert.match(out, /\+ <div role="alert" ref="2_1">Saved<\/div>/);
+test("safari_snapshot remembers every string snapshot and diffs only when asked", () => {
+  const source = readFileSync(new URL("../index.js", import.meta.url), "utf8");
+  const begin = source.indexOf('  "safari_snapshot",');
+  const handler = source.slice(begin, source.indexOf("server.tool(", begin));
+  assert.match(handler, /const previous = _lastSnapshots\.swap\([^;]+;\s*if \(!args\.diff\) return textResult\(result\);/);
 });

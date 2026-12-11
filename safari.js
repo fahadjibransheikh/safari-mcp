@@ -10,9 +10,11 @@ import { join, dirname, resolve as resolvePath } from "node:path";
 import { readFile, writeFile, unlink, appendFile, mkdir } from "node:fs/promises";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { VIEWPORT_SCRIPT, SAFE_AREA_SCRIPT, PWA_SCRIPT, WEBKIT_COMPAT_SCRIPT, ALL_SHEETS_FN } from "./injected-validators.js";
 import { escJsSingleQuote, escAppleScriptString } from "./injected-escape.js";
+import { PAGE_FIELD_JS, redactMarkupFieldValues } from "./sensitive-fields.js";
 import { currentSessionId } from "./session-context.js";
 import { allowUserTabs } from "./ownership-state.js";
 // Extension bridge is handled by index.js (WebSocket server on port 9223)
@@ -239,10 +241,15 @@ function _releaseClipboardLock() {
   _clipboardLocked = false;
 }
 
+// pbcopy/pbpaste pick the text encoding from the locale, and under launchd there is none:
+// they fall back to MacRoman, so Hebrew (any non-ASCII) went in and out as mojibake —
+// both the text the tool pasted and the user's own clipboard it put back.
+const PB_ENV = { ...process.env, LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" };
+
 // Save current clipboard and return it for later restore
 async function _saveClipboard() {
   try {
-    const { stdout } = await execFileAsync("pbpaste", []);
+    const { stdout } = await execFileAsync("pbpaste", [], { env: PB_ENV });
     return stdout;
   } catch { return null; }
 }
@@ -252,7 +259,7 @@ async function _saveClipboard() {
 // uncaughtException and kill the whole server.
 function _pbcopy(text) {
   return new Promise((resolve, reject) => {
-    const proc = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+    const proc = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"], env: PB_ENV });
     proc.stdin.on("error", reject);
     proc.on("error", reject);
     proc.on("close", resolve);
@@ -807,7 +814,7 @@ export async function saveFrontmostApp() {
   const app = await _helperGetFrontApp();
   return app?.bundleId || null;
 }
-export async function restoreFocusIfStolen(savedBundleId) {
+export async function restoreFocusIfStolen(savedBundleId, opStartMs = Date.now() - 2500) {
   // Show-intent agents (SAFARI_MCP_RAISE_ON_NAVIGATE=1) WANT Safari to keep
   // the foreground after their actions — restoring would undo the very raise
   // they asked for. The background-operation posture is unchanged by default.
@@ -816,17 +823,15 @@ export async function restoreFocusIfStolen(savedBundleId) {
   let current = await _helperGetFrontApp();
   if (current?.bundleId !== "com.apple.Safari") return;
 
-  // GUARD FIRST — check the user BEFORE any activate. If they interacted within
-  // the last couple seconds, Safari is frontmost because THEY are working in it
-  // (or just switched to it while a background instance's op was mid-flight), and
-  // restoring the previous app rips Safari out from under them — the "VS Code
-  // keeps jumping in front every few seconds" bug. The OLD code ran this guard
-  // only AFTER the first activate below, so that activate already stole focus
-  // before the guard could veto. With ~5 safari-mcp instances sharing one Safari
-  // window, every background op fired this steal. Bias HARD toward not stealing:
-  // a stale Safari-frontmost (user clicks back once) beats repeatedly yanking
-  // focus away from an active user.
-  if (await _userIsActive()) { _traceRestore(savedBundleId, "skip-user-active"); return; }
+  // GUARD FIRST — check the user BEFORE any activate. If they switched into Safari
+  // while the op was in flight, restoring the previous app rips Safari out from
+  // under them — the "VS Code keeps jumping in front every few seconds" bug.
+  // The OLD guard vetoed on ANY input in the last 2.5s, so a user typing in another
+  // app was read as "working in Safari" and the steal was left in place: Safari
+  // stayed in front and swallowed their keystrokes (most skip-user-active lines in
+  // restore-trace.log, 23.10.26). Typing can't switch apps; only a click or a
+  // modifier chord (Cmd+Tab, Spotlight) can. So veto only on those since the op began.
+  if (await _userSwitchedAppsSince(opStartMs)) { _traceRestore(savedBundleId, "skip-user-switched"); return; }
 
   _traceRestore(savedBundleId, "restore");
   // Bring previous app back. Await so the caller doesn't hand control back to
@@ -852,7 +857,7 @@ export async function restoreFocusIfStolen(savedBundleId) {
     // interacting, they own the foreground — leave it. Otherwise one more activate
     // attempt, then give up and leave Safari frontmost (the user clicks back —
     // vastly better than Safari vanishing).
-    if (await _userIsActive()) { _traceRestore(savedBundleId, "skip-user-active-late"); return; }
+    if (await _userSwitchedAppsSince(opStartMs)) { _traceRestore(savedBundleId, "skip-user-switched-late"); return; }
     await _helperActivateApp(savedBundleId).catch(() => {});
   }
 }
@@ -875,6 +880,25 @@ async function _userIdleSeconds() {
 // Safari out from under a user who just brought it to the front themselves.
 async function _userIsActive() {
   return (await _userIdleSeconds()) < 2.5;
+}
+
+// True when, since opStartMs, the user did something that can switch apps: a mouse
+// button (click on a window or the Dock) or a modifier key (Cmd+Tab, Spotlight).
+// Plain typing doesn't count. CGEventSourceSecondsSinceLastEventType via JXA
+// (~50ms, only reached when Safari is already frontmost after an op). Event types:
+// 1 leftMouseDown, 3 rightMouseDown, 25 otherMouseDown, 12 flagsChanged.
+// On failure falls back to the old any-input guard.
+// ponytail: a trackpad space-swipe into Safari isn't a click — it reads as "ours" and gets restored once.
+async function _userSwitchedAppsSince(opStartMs) {
+  const windowSec = (Date.now() - opStartMs) / 1000 + 0.25;
+  try {
+    const { stdout } = await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e",
+      'ObjC.import("CoreGraphics");var f=$.CGEventSourceSecondsSinceLastEventType;Math.min(f(1,1),f(1,3),f(1,25),f(1,12))'],
+      { timeout: 1500 });
+    const ago = parseFloat(stdout);
+    if (!Number.isFinite(ago)) return _userIsActive();
+    return ago < windowSec;
+  } catch { return _userIsActive(); }
 }
 
 // Lightweight trace of every restore decision — confirms WHICH instance (pid)
@@ -993,6 +1017,23 @@ export function setExtensionTabMarker(fn) { _markTabViaExtension = fn; }
 function _windowById(id) {
   const n = Number(id);
   return Number.isInteger(n) && n > 0 ? `window id ${n}` : null;
+}
+
+// Every window of the named profile (`window id N`), for a marker scan that missed in the target
+// window — the first of them. The extension opens the session's tab in any of the profile's
+// windows, and AppleScript-only paths (helper injection, native input) had no locus to ask, so
+// they refused a tab four windows had made invisible to them. Without a profile: none.
+async function _otherProfileWindows() {
+  if (!SAFARI_PROFILE) return [];
+  const p = SAFARI_PROFILE.replace(/"/g, '\\"');
+  const raw = await osascriptFast(`tell application "Safari"
+  set out to ""
+  repeat with w in every window
+    if name of w starts with "${p} —" then set out to out & (id of w as text) & ","
+  end repeat
+  return out
+end tell`).catch(() => "");
+  return String(raw || "").split(",").map(_windowById).filter(Boolean);
 }
 
 // Page JavaScript that answers "1" when the page carries exactly `marker`: in window.name, or in
@@ -1149,6 +1190,7 @@ end tell`).catch(() => "");
   return String(ids).split(",").map(_windowById).filter(Boolean);
 }
 
+// Without one, the profile's other windows are scanned (_otherProfileWindows).
 async function _resolveSessionTab({ elsewhere = null } = {}) {
   if (!elsewhere && !SAFARI_PROFILE) elsewhere = _otherWindows;
   const s = _st();
@@ -1176,8 +1218,8 @@ async function _resolveSessionTab({ elsewhere = null } = {}) {
       // makes of s.activeTabMarker while the scan runs.
       const marker = s.activeTabMarker;
       let found = await _scanForMarker(marker, s.activeTabIndex);
-      if (found && !found.idx && elsewhere) {
-        for (const win of await elsewhere()) {
+      if (found && !found.idx) {
+        for (const win of await (elsewhere || _otherProfileWindows)()) {
           const there = win !== found.win && await _scanForMarker(marker, s.activeTabIndex, win);
           if (there?.idx) { found = there; break; }
         }
@@ -1271,6 +1313,7 @@ async function osascript(script, { timeout = 10000 } = {}) {
   // Save frontmost app via daemon BEFORE subprocess (~0.1ms)
   // Skip if an outer caller (extensionOrFallback) already handles focus
   const shouldGuardFocus = !_focusGuardActive;
+  const opStart = Date.now();
   const frontApp = shouldGuardFocus ? await _helperGetFrontApp() : null;
   try {
     const { stdout } = await execFileAsync("osascript", ["-e", script], {
@@ -1293,7 +1336,7 @@ async function osascript(script, { timeout = 10000 } = {}) {
   } finally {
     // Awaited restore — caller must not return to user-space while Safari is still frontmost.
     if (shouldGuardFocus && frontApp?.bundleId && frontApp.bundleId !== 'com.apple.Safari') {
-      await restoreFocusIfStolen(frontApp.bundleId).catch(() => {});
+      await restoreFocusIfStolen(frontApp.bundleId, opStart).catch(() => {});
     }
   }
 }
@@ -1309,6 +1352,7 @@ async function osascriptFast(script, { timeout = 10000, noFocusGuard = false } =
   // already handles focus, or if the caller knows the script is read-only and
   // not worth the round-trip overhead (e.g. background polling every 3s).
   const shouldGuardFocus = !_focusGuardActive && !noFocusGuard;
+  const opStart = Date.now();
   const frontApp = shouldGuardFocus ? await _helperGetFrontApp() : null;
 
   try {
@@ -1334,7 +1378,7 @@ async function osascriptFast(script, { timeout = 10000, noFocusGuard = false } =
     return await osascript(script, { timeout });
   } finally {
     if (shouldGuardFocus && frontApp?.bundleId && frontApp.bundleId !== "com.apple.Safari") {
-      await restoreFocusIfStolen(frontApp.bundleId).catch(() => {});
+      await restoreFocusIfStolen(frontApp.bundleId, opStart).catch(() => {});
     }
   }
 }
@@ -1565,7 +1609,18 @@ async function _helperNativeHover(x, y, windowId = 0, dwellMs = 500, restoreMous
 // Sends a CGEvent keyboard command to the Swift helper daemon.
 // No focus stealing — sends key events directly to the target window via PID.
 function _helperNativeKeyboard(keyCode, flags = [], windowId = 0, timeout = 5000) {
-  return _withTargetTabFronted(() => _helperNativeKeyboardRaw(keyCode, flags, windowId, timeout));
+  return _withTargetTabFronted(async () => {
+    // A key event posted to Safari's process goes to Safari's FRONT window, whatever
+    // window id it names. When that is someone else's window (the user browsing in
+    // another Safari window), the keystroke would type into their page — refuse.
+    if (windowId) {
+      const front = Number(await osascriptFast(`tell application "Safari" to return (id of front window) as text`, { noFocusGuard: true }).catch(() => NaN));
+      if (Number.isFinite(front) && front !== Number(windowId)) {
+        throw new Error(`another Safari window (id ${front}) is in front, so the keystroke would land there instead of this session's window (id ${windowId}) — not sent. Use safari_press_key / safari_type_text, or retry later.`);
+      }
+    }
+    return _helperNativeKeyboardRaw(keyCode, flags, windowId, timeout);
+  });
 }
 
 async function _helperNativeKeyboardRaw(keyCode, flags = [], windowId = 0, timeout = 5000) {
@@ -1611,6 +1666,90 @@ async function _helperNativeKeyboardRaw(keyCode, flags = [], windowId = 0, timeo
       reject(e);
     }
   }));
+}
+
+// Acts on a web element through Safari's accessibility tree (see axDomAct in
+// safari-helper.swift): press → isTrusted mousedown/mouseup/click, value → isTrusted
+// beforeinput/input. Never activates Safari, raises a window or moves the cursor.
+// The element must carry DOM id `domId` and sit in its window's selected tab.
+// A tab just selected in a background window reaches the accessibility tree a beat later
+// (measured: not there after the 120ms tab settle, there after ~1s), so a miss is retried.
+async function _helperAxDom(domId, action, value, timeout = 12000) {
+  for (const wait of [250, 500, 1000, 0]) {
+    try {
+      return await _helperAxDomOnce(domId, action, value, timeout);
+    } catch (e) {
+      if (!wait || !/^ax-dom-not-found/.test(e.message)) throw e;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
+
+async function _helperAxDomOnce(domId, action, value, timeout) {
+  await assertScreenUnlocked();
+  return _withHelperLock(() => new Promise((resolve, reject) => {
+    if (!_helperProc) startHelper();
+    if (!_helperProc || !_helperProc.stdin || !_helperProc.stdin.writable) {
+      reject(new Error("safari-helper not available for accessibility input"));
+      return;
+    }
+    let resolved = false;
+    const timer = setTimeout(() => {
+      if (resolved) return;
+      resolved = true;
+      _replaceHelperCb(cb, () => {});
+      reject(new Error("accessibility input timeout"));
+    }, timeout);
+    function cb(line) {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timer);
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed.error) reject(new Error(parsed.error));
+        else resolve(parsed.result ?? "");
+      } catch {
+        resolve(line);
+      }
+    }
+    _helperQueue.push(cb);
+    const cmd = { axDom: { id: domId, action } };
+    if (value !== undefined) cmd.axDom.value = value;
+    try {
+      _helperProc.stdin.write(_helperLine(cmd, cb));
+    } catch (e) {
+      _dropHelperCb(cb);
+      clearTimeout(timer);
+      resolved = true;
+      reject(e);
+    }
+  }));
+}
+
+// JS that finds an element, and stamps it with a DOM id the helper can find in the AX
+// tree (WebKit exposes ids as AXDOMIdentifier). A unique existing id is reused; otherwise
+// a temporary one goes on, and _axUnstampJs puts the original back.
+function _axStampJs(findExpr, scroll = true) {
+  return `(function(){
+    ${PAGE_FIELD_JS}
+    var el = ${findExpr};
+    if (!el || el.nodeType !== 1) return JSON.stringify({error: 'not found'});
+    ${scroll ? "el.scrollIntoView({block:'center', behavior:'instant'});" : ""}
+    var id = el.id, tmp = false;
+    if (!id || document.querySelectorAll('#' + CSS.escape(id)).length !== 1) {
+      el.setAttribute('data-mcpax-prev-id', el.id || '');
+      id = 'mcpax-' + Math.random().toString(36).slice(2, 10);
+      el.id = id; tmp = true;
+    }
+    return JSON.stringify({id: id, tmp: tmp, tag: el.tagName,
+      text: (el.innerText || el.textContent || __mcpValue(el, el.value) || '').trim().substring(0, 50)});
+  })()`;
+}
+
+function _axUnstampJs(id) {
+  return `(function(){var el=document.getElementById('${id}');if(!el)return;` +
+    `var p=el.getAttribute('data-mcpax-prev-id');el.removeAttribute('data-mcpax-prev-id');` +
+    `if(p)el.id=p;else el.removeAttribute('id');})()`;
 }
 
 // ========== NATIVE FOCUS OPERATIONS VIA DAEMON ==========
@@ -1729,13 +1868,14 @@ async function _withTargetTabFronted(fn) {
 
   // Only a tab this session can prove is its own gets the event. Without that proof the event
   // would land in whatever tab is selected — the user's.
-  const idx = _st().hasOwnedTab ? await resolveActiveTab() : _st().activeTabIndex;
+  const { idx, win } = _st().hasOwnedTab ? await _resolveSessionTab() : { idx: _st().activeTabIndex, win: null };
   if (!idx && _st().hasOwnedTab) {
     throw new Error("Tab tracking lost — refusing to act in the selected tab (native input, screenshot): it is the user's. Call safari_new_tab to reopen.");
   }
   if (!idx) return await fn(); // no owned tab — nothing to front
 
-  const winRef = getTargetWindowRef();
+  // The window the marker was found in: one of the profile's windows, not always the first.
+  const winRef = win || getTargetWindowRef();
   let prev;
   try {
     prev = Number(
@@ -1758,9 +1898,13 @@ async function _withTargetTabFronted(fn) {
   }
 
   _tabFrontedDepth++;
+  // Geometry and the keyboard's front-window check measure that same window.
+  const prevOverride = _pinnedWindowOverride;
+  if (win) _pinnedWindowOverride = { winRef, winId: Number(/\d+/.exec(winRef)[0]), tabIndex: idx };
   try {
     return await fn();
   } finally {
+    _pinnedWindowOverride = prevOverride;
     _tabFrontedDepth--;
     // Always hand the user's tab back — even if the event threw.
     if (mustSwitch) {
@@ -1969,6 +2113,7 @@ async function runJSLarge(js, { tabIndex, timeout = 30000, elsewhere = null } = 
   // Save frontmost app via daemon before subprocess execution
   // Skip if outer caller already handles focus
   const shouldGuard = !_focusGuardActive;
+  const opStart = Date.now();
   const frontApp = shouldGuard ? await _helperGetFrontApp() : null;
   try {
     const { stdout } = await execFileAsync("osascript", [tmpFile], {
@@ -1988,7 +2133,7 @@ async function runJSLarge(js, { tabIndex, timeout = 30000, elsewhere = null } = 
     unlink(tmpFile).catch(() => {});
     // Awaited restore — caller must not return to user-space while Safari is still frontmost.
     if (shouldGuard && frontApp?.bundleId && frontApp.bundleId !== 'com.apple.Safari') {
-      await restoreFocusIfStolen(frontApp.bundleId).catch(() => {});
+      await restoreFocusIfStolen(frontApp.bundleId, opStart).catch(() => {});
     }
   }
 }
@@ -2290,9 +2435,10 @@ export async function readPage({ selector, maxLength = 50000 } = {}) {
     const sel = escJsSingleQuote(selector);
     return runJS(
       `(function(){
+        ${PAGE_FIELD_JS}
         var el = document.querySelector('${sel}');
         if (!el) return 'Element not found: ${sel}';
-        if (el.value !== undefined && el.value !== '') return el.value.substring(0,${Number(maxLength)});
+        if (el.value !== undefined && el.value !== '') return __mcpValue(el, el.value).substring(0,${Number(maxLength)});
         return (el.innerText || el.textContent || '').substring(0,${Number(maxLength)});
       })()`
     );
@@ -2337,7 +2483,7 @@ export async function readPage({ selector, maxLength = 50000 } = {}) {
 }
 
 export async function getPageSource({ maxLength = 200000 } = {}) {
-  return runJS(`document.documentElement.outerHTML.substring(0,${Number(maxLength)})`);
+  return redactMarkupFieldValues(await runJS(`document.documentElement.outerHTML.substring(0,${Number(maxLength)})`));
 }
 
 // ========== CLICK ==========
@@ -2346,6 +2492,9 @@ export async function getPageSource({ maxLength = 200000 } = {}) {
 // Includes: mcpClick (full event sequence), mcpReactClick (React Fiber), mcpFindText (fast TreeWalker)
 // Loaded from mcp-helpers.js at startup — enables syntax highlighting, linting, and easier maintenance
 const INJECT_MCP_HELPERS = readFileSync(join(__dirname, 'mcp-helpers.js'), 'utf8');
+// The version the file sets on window.__mcpVersion. ensureHelpers compares it, so a tab
+// that still holds an older copy (injected before an upgrade) gets the current one.
+export const MCP_HELPERS_VERSION = Number((INJECT_MCP_HELPERS.match(/window\.__mcpVersion !== (\d+)\)/) || [])[1]) || 0;
 
 // NOTE: ~300 lines of legacy inline helpers were here — now in mcp-helpers.js (deleted in v2.4.0)
 
@@ -2397,8 +2546,9 @@ async function ensureHelpers() {
   const now = Date.now();
   if (_st().activeTabURL && _helpersInjectedForUrl === _st().activeTabURL && (now - _helpersInjectedAt) < HELPERS_CACHE_MS) return;
 
-  // Check if helpers are actually present (not just version flag)
-  const check = await runJS("(typeof mcpClickWithReact==='function'&&typeof mcpFindText==='function'&&typeof mcpReactSelectSet==='function')?'ok':'missing'").catch(() => 'missing');
+  // Check that helpers are present and current: functions alone would keep an older copy
+  // (for example the one that clicked twice, #208) alive in a tab opened before an upgrade.
+  const check = await runJS(`(window.__mcpVersion===${MCP_HELPERS_VERSION}&&typeof mcpClickWithReact==='function'&&typeof mcpFindText==='function'&&typeof mcpReactSelectSet==='function')?'ok':'missing'`).catch(() => 'missing');
   if (check === 'ok') {
     _helpersInjectedForUrl = _st().activeTabURL;
     _helpersInjectedAt = now;
@@ -2534,10 +2684,13 @@ export async function rightClick({ selector, x, y }) {
   throw new Error("rightClick requires selector or x/y coordinates");
 }
 
-// ========== NATIVE CLICK (OS-level CGEvent — produces isTrusted: true) ==========
-// Unlike JS clicks (dispatchEvent/element.click), CGEvent clicks are real OS input.
-// Sites with WAF protection (G2, Cloudflare, etc.) that check isTrusted will accept these.
-// Trade-off: this moves the physical mouse cursor and requires Safari to be visible.
+// ========== NATIVE CLICK (accessibility press — produces isTrusted: true) ==========
+// Unlike JS clicks (dispatchEvent/element.click), this is a click WebKit itself performs:
+// mousedown/mouseup/click arrive with isTrusted:true, so isTrusted-gated handlers (WAFs,
+// Google's editors, G2, Cloudflare) accept it. It goes through the accessibility tree,
+// not the mouse: Safari is never activated, no window is raised and the cursor stays put.
+// (The CGEvent click it replaces only landed when Safari was frontmost, so it activated
+// Safari and moved the cursor — stealing the user's focus on every call.)
 
 export async function nativeClick(args) {
   // Helpers are only needed to LOCATE an element (ref/selector/text). With explicit
@@ -2654,162 +2807,60 @@ async function _withPinnedTabFronted(pinned, fn) {
     await osascriptFast(`tell application "Safari" to tell ${winRef} to set current tab to tab ${tabIndex}`);
     await new Promise((r) => setTimeout(r, NATIVE_TAB_SETTLE_MS));
   }
-  // On macOS 26 a window-targeted CGEvent silently no-ops when the target window is
-  // NOT the frontmost Safari window (issue #29 — verified live: the math was right,
-  // the event was delivered, the checkbox never toggled; a front-window click landed).
-  // Raise the pinned window within Safari for the duration of the click. This does not
-  // steal app focus — Safari's window order changes, the active app does not.
-  let prevFrontWinId = null;
-  try {
-    prevFrontWinId = Number(await osascriptFast(`tell application "Safari" to return (id of front window) as text`));
-  } catch (_e) { /* leave as-is */ }
-  const mustRaise = Number.isFinite(prevFrontWinId) && prevFrontWinId !== pinned.winId;
-  if (mustRaise) {
-    await osascriptFast(`tell application "Safari" to tell ${winRef} to set index to 1`);
-    await new Promise((r) => setTimeout(r, NATIVE_TAB_SETTLE_MS));
-  }
-  // A CGEvent goes to the FRONTMOST APPLICATION, not to the window id we aim at.
-  // Measured 23.8.26: WhatsApp was frontmost, so every "successful" native click was
-  // delivered to WhatsApp — the page never saw it. Raising Safari's own window (above)
-  // does not change which app is frontmost; Safari itself has to be activated.
-  // This is the one moment the tool legitimately needs the foreground, and the saved
-  // app is handed back in the finally below.
-  const savedApp = await saveFrontmostApp().catch(() => null);
-  const mustActivate = savedApp !== "com.apple.Safari";
-  if (mustActivate) {
-    await _helperActivateApp("com.apple.Safari").catch(() => {});
-    await new Promise((r) => setTimeout(r, 150)); // activate() is async at the OS level
-  }
-  // With Safari genuinely frontmost and the right window raised, use the GLOBAL event
-  // tap instead of postToPid. Verified 23.8.26 on macOS 26: a window-targeted
-  // postToPid click reports success and never reaches the page — proven on a plain
-  // <a> in example.com with a click listener armed, which never fired. The global tap
-  // moves the cursor, clicks, and restores it — the same path a person's click takes,
-  // and the only one that actually lands. This is why the pin has to raise Safari.
-  _pinnedForceGlobalTap = true;
-  // _nativeClickImpl reads geometry via _getSafariWindowGeometry(), which resolves the
-  // profile window by name. Override the resolution for the duration of this call so
-  // geometry, toolbar math, and the CGEvent all target the pinned window.
+  // No window raise and no Safari activation: the accessibility press reaches the selected
+  // tab of a background window. (The CGEvent click needed both, which stole the user's
+  // focus on every pinned click.) _getSafariWindowGeometry still resolves the pinned
+  // window for the callers that measure geometry (hover, keyboard).
   const prevOverride = _pinnedWindowOverride;
   _pinnedWindowOverride = pinned;
   try {
     return await fn();
   } finally {
     _pinnedWindowOverride = prevOverride;
-    _pinnedForceGlobalTap = false;
     if (mustSwitch) {
       try { await osascriptFast(`tell application "Safari" to tell ${winRef} to set current tab to tab ${prev}`); }
       catch (_e) { /* restore is best-effort */ }
     }
-    // Hand the previous front window back — the user (or another session) had it up.
-    if (mustRaise && Number.isFinite(prevFrontWinId)) {
-      try { await osascriptFast(`tell application "Safari" to tell window id ${prevFrontWinId} to set index to 1`); }
-      catch (_e) { /* restore is best-effort */ }
-    }
-    // And give the foreground back to whatever app had it. restoreFocusIfStolen keeps
-    // its own guard: if the user has been interacting, it leaves Safari alone rather
-    // than yanking the window out from under them.
-    if (mustActivate && savedApp) {
-      try { await restoreFocusIfStolen(savedApp); } catch (_e) { /* best-effort */ }
-    }
   }
 }
 let _pinnedWindowOverride = null;
-// Set only inside a pinned click, where Safari has been raised to the front. Tells the
-// click layer to use the global event tap (windowId 0) instead of postToPid.
-let _pinnedForceGlobalTap = false;
 
 async function _nativeClickImpl({ selector, text, x, y, ref, doubleClick = false }) {
-
-  // Step 1: Get element's viewport coordinates via JavaScript
-  let viewportCoords;
-  if (ref || selector || text) {
-    let jsExpr;
-    if (ref) {
-      jsExpr = `(function(){
-        var el = mcpFindRef('${ref}');
-        if (!el) return JSON.stringify({error: 'Element not found: ref=${ref}'});
-        el.scrollIntoView({block:'center', behavior:'instant'});
-        var rect = el.getBoundingClientRect();
-        return JSON.stringify({
-          x: Math.round(rect.left + rect.width / 2),
-          y: Math.round(rect.top + rect.height / 2),
-          tag: el.tagName,
-          text: (el.innerText || el.textContent || '').trim().substring(0, 50)
-        });
-      })()`;
-    } else if (selector) {
-      const sel = escJsSingleQuote(selector);
-      jsExpr = `(function(){
-        var el = document.querySelector('${sel}');
-        if (!el) return JSON.stringify({error: 'Element not found: ${sel}'});
-        el.scrollIntoView({block:'center', behavior:'instant'});
-        var rect = el.getBoundingClientRect();
-        return JSON.stringify({
-          x: Math.round(rect.left + rect.width / 2),
-          y: Math.round(rect.top + rect.height / 2),
-          tag: el.tagName,
-          text: (el.innerText || el.textContent || '').trim().substring(0, 50)
-        });
-      })()`;
-    } else {
-      const safeText = escJsSingleQuote(text);
-      jsExpr = `(function(){
-        var el = mcpFindText('${safeText}', true) || mcpFindText('${safeText}', false);
-        if (!el) return JSON.stringify({error: 'Element not found with text: ${safeText}'});
-        el.scrollIntoView({block:'center', behavior:'instant'});
-        var rect = el.getBoundingClientRect();
-        return JSON.stringify({
-          x: Math.round(rect.left + rect.width / 2),
-          y: Math.round(rect.top + rect.height / 2),
-          tag: el.tagName,
-          text: (el.innerText || el.textContent || '').trim().substring(0, 50)
-        });
-      })()`;
-    }
-
-    const result = await runJS(jsExpr);
-    try {
-      viewportCoords = JSON.parse(result);
-    } catch {
-      throw new Error("Failed to get element coordinates: " + result);
-    }
-    if (viewportCoords.error) {
-      throw new Error(viewportCoords.error);
-    }
+  let findExpr, what;
+  if (ref) {
+    findExpr = `mcpFindRef('${escJsSingleQuote(ref)}')`; what = `ref=${ref}`;
+  } else if (selector) {
+    findExpr = `document.querySelector('${escJsSingleQuote(selector)}')`; what = selector;
+  } else if (text) {
+    const t = escJsSingleQuote(text);
+    findExpr = `(mcpFindText('${t}', true) || mcpFindText('${t}', false))`; what = `text "${text}"`;
   } else if (x !== undefined && y !== undefined) {
-    // Direct viewport coordinates provided
-    viewportCoords = { x: Number(x), y: Number(y), tag: 'point', text: '' };
+    findExpr = `document.elementFromPoint(${Number(x)}, ${Number(y)})`; what = `point (${x},${y})`;
   } else {
     throw new Error("nativeClick requires selector, text, ref, or x/y coordinates");
   }
+  // A point is already in view — scrolling would move the element out from under it.
+  const raw = await runJS(_axStampJs(findExpr, x === undefined || !!(ref || selector || text)));
+  let target;
+  try { target = JSON.parse(raw); } catch { throw new Error("Failed to locate element: " + raw); }
+  if (target.error) throw new Error(`Element not found: ${what}`);
 
-  // Step 2: Get Safari window position and toolbar geometry
-  const geo = await _getSafariWindowGeometry();
-
-  // Step 3: Calculate absolute screen coordinates
-  // screenX = windowLeft + viewportX
-  // screenY = windowTop + toolbarHeight + viewportY
-  const screenX = geo.windowX + viewportCoords.x;
-  const screenY = geo.windowY + geo.toolbarHeight + viewportCoords.y;
-
-  // Sanity check: ensure coordinates are within the window bounds
-  if (screenX < geo.windowX || screenX > geo.windowRight ||
-      screenY < geo.windowY || screenY > geo.windowBottom) {
-    console.error(`[Safari MCP] nativeClick: coords (${screenX},${screenY}) outside window bounds (${geo.windowX},${geo.windowY})-(${geo.windowRight},${geo.windowBottom}). Proceeding anyway.`);
+  let how;
+  try {
+    how = await _helperAxDom(target.id, "press");
+    if (doubleClick) {
+      // AX has no double press: two trusted clicks, then the dblclick event itself
+      // (synthetic — WebKit offers no trusted way to produce one without the mouse).
+      await _helperAxDom(target.id, "press");
+      await runJS(`(function(){var el=document.getElementById('${target.id}');` +
+        `if(el)el.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true,detail:2}));})()`);
+    }
+  } finally {
+    if (target.tmp) await runJS(_axUnstampJs(target.id)).catch(() => {});
   }
-
-  // Step 4: Perform the native click via CGEvent (targeted to specific window — no mouse move, no focus steal)
-  // MUST have windowId — legacy path (windowId=0) moves mouse and may steal focus
-  if (!geo.windowId) throw new Error("Cannot native-click without Safari window ID — would move mouse and steal focus");
-  // windowId 0 selects the global tap. Only a pinned click may ask for it: that path
-  // has already raised Safari and its own window, so moving the cursor is expected and
-  // the focus is handed back afterwards.
-  await _helperNativeClick(screenX, screenY, doubleClick, _pinnedForceGlobalTap ? 0 : geo.windowId);
-
   const clickType = doubleClick ? 'Native double-clicked' : 'Native clicked';
-  const label = viewportCoords.tag + (viewportCoords.text ? ` "${viewportCoords.text}"` : '');
-  return `${clickType}: ${label} at screen (${screenX},${screenY})`;
+  const label = target.tag + (target.text ? ` "${target.text}"` : '');
+  return `${clickType}: ${label} (${how}; Safari stayed in the background)`;
 }
 
 // ========== NATIVE HOVER (OS-level CGEvent mouse move — triggers real :hover and mouseenter) ==========
@@ -2912,7 +2963,7 @@ export async function fill({ selector, value, ref }) {
   // silent catch made the whole strategy vanish without a trace.
   const lexVal = JSON.stringify(String(value)).slice(1, -1).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
   const result = await runJS(
-    `(function(){try{var el=document.querySelector('${sel}');if(!el){var q=function(r){var a=r.querySelectorAll('*');for(var i=0;i<a.length;i++){if(a[i].shadowRoot){el=a[i].shadowRoot.querySelector('${sel}');if(el)return el;el=q(a[i].shadowRoot);if(el)return el;}}return null;};el=q(document);}if(!el)return 'Element not found: ${sel}';el.focus();if(el.isContentEditable||el.getAttribute('contenteditable')==='true'){` +
+    `(function(){${PAGE_FIELD_JS}try{var el=document.querySelector('${sel}');if(!el){var q=function(r){var a=r.querySelectorAll('*');for(var i=0;i<a.length;i++){if(a[i].shadowRoot){el=a[i].shadowRoot.querySelector('${sel}');if(el)return el;el=q(a[i].shadowRoot);if(el)return el;}}return null;};el=q(document);}if(!el)return 'Element not found: ${sel}';el.focus();if(el.isContentEditable||el.getAttribute('contenteditable')==='true'){` +
     // Quill editor detection (LinkedIn share composer in 2026 — they migrated from
     // ProseMirror, Slack message editor, many enterprise apps). The Quill instance is
     // attached to `.ql-container.__quill` (v2) or accessible via React Fiber's
@@ -3027,8 +3078,8 @@ export async function fill({ selector, value, ref }) {
     `el.dispatchEvent(new Event('change',{bubbles:true,composed:true}));` +
     `if(!inDlg){el.dispatchEvent(new Event('blur',{bubbles:true,composed:true}));el.dispatchEvent(new Event('focusout',{bubbles:true,composed:true}));el.focus();}` +
     `var actual=(el.value!==undefined?el.value:'');` +
-    `if(actual!=='${val}'){return '__FILL_VALUE_MISMATCH__:'+actual.substring(0,80);}` +
-    `return 'Filled: '+actual.substring(0,50);}catch(e){return 'ERR: '+e.message;}})()`
+    `if(actual!=='${val}'){return '__FILL_VALUE_MISMATCH__:'+__mcpValue(el,actual).substring(0,80);}` +
+    `return 'Filled: '+__mcpValue(el,actual).substring(0,50);}catch(e){return 'ERR: '+e.message;}})()`
   );
 
   // ProseMirror editor with no view access: use char-by-char with beforeinput events
@@ -3177,6 +3228,7 @@ export async function verifyState({ selector, expected, ref }) {
   const expSnippet = String(expected || '').substring(0, 30).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\n/g, "\\n").replace(/\r/g, "");
   return runJS(
     `(function(){
+      ${PAGE_FIELD_JS}
       var el = document.querySelector('${sel}');
       if (!el && window.mcpQuerySelectorDeep) el = window.mcpQuerySelectorDeep('${sel}');
       if (!el) return JSON.stringify({ match: false, mode: 'not-found', actual: '', expected: '${exp}' });
@@ -3236,9 +3288,9 @@ export async function verifyState({ selector, expected, ref }) {
       // Detect React store/_valueTracker mismatch — common Featured.com / Next.js RSC bug
       if (!match && el._valueTracker && typeof el._valueTracker.getValue === 'function') {
         var tracked = el._valueTracker.getValue();
-        if (tracked !== actualVal) hint = 'React _valueTracker out of sync (tracked=' + JSON.stringify(tracked.substring(0, 60)) + ')';
+        if (tracked !== actualVal) hint = 'React _valueTracker out of sync (tracked=' + JSON.stringify(__mcpValue(el, tracked).substring(0, 60)) + ')';
       }
-      return JSON.stringify({ match: match, mode: 'input', actual: actualVal.substring(0, 200), expected: expected.substring(0, 200), hint: hint });
+      return JSON.stringify({ match: match, mode: 'input', actual: __mcpValue(el, actualVal).substring(0, 200), expected: expected.substring(0, 200), hint: hint });
     })()`
   );
 }
@@ -3376,6 +3428,12 @@ const jsKeyMap = {
   f1: "F1", f2: "F2", f3: "F3", f4: "F4", f5: "F5", f6: "F6",
 };
 
+// The extension dispatches `key` as given, and pages compare it to the DOM value, so the
+// short names safari_press_key documents ("down", "enter") must be translated before it.
+export function domKeyName(key) {
+  return jsKeyMap[String(key).toLowerCase()] || key;
+}
+
 // macOS virtual key codes for CGEvent keyboard (used by _helperNativeKeyboard).
 // These are the HID-level codes that postToPid uses, NOT JS keyCode values.
 const macKeyCodeMap = {
@@ -3411,13 +3469,39 @@ export async function nativeType(args) {
 }
 
 async function _nativeTypeImpl({ value, selector, ref }) {
-  // Focus the target element if selector/ref provided
-  if (ref || selector) {
-    const sel = ref ? refSelector(ref) : escJsSingleQuote(selector);
-    await runJS(`(function(){ var el=document.querySelector('${sel}'); if(el){el.focus();el.click();} return el?'focused':'not found'; })()`);
-    await new Promise(r => setTimeout(r, 50));
+  const sel = ref ? refSelector(ref) : selector;
+  const findExpr = sel ? `document.querySelector('${escJsSingleQuote(sel)}')` : "document.activeElement";
+  // An <input>/<textarea> takes the text through the accessibility tree: the value is
+  // spliced in at the caret here, and WebKit applies it with isTrusted beforeinput/input
+  // — any script, no clipboard, no keystrokes. Rich editors (contenteditable) and
+  // cross-origin iframes would lose their own model that way, so they keep the paste.
+  const probe = await runJS(`(function(){
+    var el = ${findExpr};
+    if (!el) return JSON.stringify({kind: 'missing'});
+    var tag = el.tagName;
+    if ((tag === 'INPUT' || tag === 'TEXTAREA') && !el.readOnly && !el.disabled) {
+      var v = el.value, s = v.length, e = v.length;
+      try { if (el.selectionStart != null) { s = el.selectionStart; e = el.selectionEnd; } } catch (_) {}
+      return JSON.stringify({kind: 'value', next: v.slice(0, s) + ${JSON.stringify(value)} + v.slice(e), caret: s + ${value.length}});
+    }
+    el.focus();
+    return JSON.stringify({kind: 'paste'});
+  })()`);
+  let p;
+  try { p = JSON.parse(probe); } catch { p = { kind: "paste" }; }
+  if (p.kind === "missing") throw new Error(`Element not found: ${sel}`);
+  if (p.kind !== "value") return await _nativeTypeViaClipboard(value);
+
+  const target = JSON.parse(await runJS(_axStampJs(findExpr, false)));
+  if (target.error) throw new Error(`Element not found: ${sel || "focused element"}`);
+  try {
+    await _helperAxDom(target.id, "value", p.next);
+    await runJS(`(function(){var el=document.getElementById('${target.id}');` +
+      `try{el.setSelectionRange(${p.caret},${p.caret})}catch(_){}})()`).catch(() => {});
+  } finally {
+    if (target.tmp) await runJS(_axUnstampJs(target.id)).catch(() => {});
   }
-  return await _nativeTypeViaClipboard(value);
+  return `Typed ${value.length} chars into ${target.tag} (accessibility input, isTrusted; Safari stayed in the background)`;
 }
 
 export async function nativeKeyboard(args) {
@@ -3810,10 +3894,9 @@ export async function replaceEditorContent({ text }) {
 
   // Airtable-style embed where React fiber sync failed (wrapper.onChange was
   // a no-op, or the site guards writes by permission/readOnly). Fall back to
-  // native clipboard paste via CGEvent: forces readOnly=false first, activates
-  // Safari, focuses the textarea, and sends Cmd+A/Cmd+V targeted to the window.
+  // native clipboard paste via CGEvent: forces readOnly=false first, focuses the
+  // textarea, and sends Cmd+A/Cmd+V to the Safari window (Safari stays in the background).
   if (mpParsed && mpParsed.kind === 'monaco' && mpParsed.hasTextarea) {
-    const savedFrontApp = await saveFrontmostApp();
     try {
       // Step 1: Install editor capture hook (if not already) + try to find visible editable editor
       await runJS(
@@ -3832,33 +3915,29 @@ export async function replaceEditorContent({ text }) {
           return 'hook-installed';
         })()`
       );
-      // Step 2: Activate Safari to frontmost — required for CGEvent keyboard to reach web content
-      await _helperActivateApp("com.apple.Safari");
-      await new Promise(r => setTimeout(r, 300));
-      // Step 3: Focus Monaco's input textarea
+      // Step 2: Focus Monaco's input textarea. Safari is NOT activated: the keystrokes
+      // below go to Safari's process (postToPid), which reaches a background window —
+      // activating Safari here took the user's focus on every Monaco replace.
       await runJS(`(function(){var t=document.querySelector('.monaco-editor textarea.inputarea');if(t){t.focus();return 'focused';}return 'no-textarea';})()`);
       await new Promise(r => setTimeout(r, 100));
-      // Step 4: Cmd+A + Cmd+V via GLOBAL CGEvent (cghidEventTap) — reaches web content
-      // reliably since Safari is frontmost
-      await _helperNativeKeyboard(0, ["cmd"], 0); // Cmd+A global
+      const { windowId: winId } = await _getSafariWindowGeometry();
+      if (!winId) throw new Error("no Safari window id for background keystrokes");
+      // Step 3: Cmd+A, then the text through the clipboard + Cmd+V, to the Safari window
+      await _helperNativeKeyboard(0, ["cmd"], winId);
       await new Promise(r => setTimeout(r, 100));
-      // Write clipboard + paste via global CGEvent (not windowed)
       await _acquireClipboardLock();
       try {
         const savedClip = await _saveClipboard();
         await _pbcopy(text);
-        await _helperNativeKeyboard(9, ["cmd"], 0); // Cmd+V global
+        await _helperNativeKeyboard(9, ["cmd"], winId);
         await new Promise(r => setTimeout(r, 200));
         await _restoreClipboard(savedClip);
       } finally {
         _releaseClipboardLock();
       }
       await new Promise(r => setTimeout(r, 300));
-      // Restore original front app
-      if (savedFrontApp) await restoreFocusIfStolen(savedFrontApp);
       return 'Monaco(native-paste): replaced ' + text.split('\n').length + ' lines';
     } catch(e) {
-      if (savedFrontApp) await restoreFocusIfStolen(savedFrontApp).catch(() => {});
       // Fall through to remaining editor-type checks
     }
   }
@@ -3977,7 +4056,51 @@ export async function replaceEditorContent({ text }) {
 
 export async function screenshot({ fullPage = false } = {}) {
   await refreshTargetWindow();
+  // A locked Mac hides every window behind the lock screen: screencapture returns the
+  // lock screen and ScreenCaptureKit refuses to start. The page can still paint itself.
+  if (await isScreenLocked()) return domScreenshot({ fullPage });
   return _withTargetTabFronted(() => _screenshotFronted({ fullPage }));
+}
+
+let _html2canvasSource = null;
+
+// The tab draws its own DOM onto a canvas with html2canvas-pro (a re-implementation of
+// painting, not an SVG foreignObject, which WebKit taints so toDataURL throws). Works with
+// no screen at all; fidelity is a little below a real capture (no video frames, plugins or
+// cross-origin images without CORS). Start-then-poll so it also works on the AppleScript
+// path, where `do JavaScript` cannot await a Promise.
+export async function domScreenshot({ fullPage = false, timeoutMs = 45000 } = {}) {
+  const ready = await runJS("(function(){var h=window.html2canvas;return typeof h==='function'||!!(h&&h.default)})()");
+  if (String(ready) !== "true") {
+    if (!_html2canvasSource) {
+      const require = createRequire(import.meta.url);
+      // The package exports only its module entries; the browser build sits beside them.
+      const dist = dirname(require.resolve("html2canvas-pro"));
+      _html2canvasSource = await readFile(join(dist, "html2canvas-pro.min.js"), "utf8");
+    }
+    await runJSLarge(`${_html2canvasSource};'loaded'`);
+  }
+  await runJS(
+    `(function(){var h=window.html2canvas,f=typeof h==='function'?h:h&&h.default;` +
+    `window.__safariMcpShot={state:'running'};var full=${fullPage ? "true" : "false"};` +
+    `var w=innerWidth,ht=full?document.documentElement.scrollHeight:innerHeight;` +
+    `f(document.documentElement,{x:full?0:scrollX,y:full?0:scrollY,width:w,height:Math.min(ht,8000),` +
+    `windowWidth:w,windowHeight:innerHeight,scale:1,useCORS:true,logging:false,backgroundColor:'#ffffff'})` +
+    `.then(function(c){window.__safariMcpShot={state:'done',data:c.toDataURL('image/jpeg',0.8).split(',')[1]}},` +
+    `function(e){window.__safariMcpShot={state:'error',error:String(e&&e.message||e)}});return 'started'})()`
+  );
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const raw = await runJS(
+      "(function(){var s=window.__safariMcpShot||{};var out=JSON.stringify(s);if(s.state!=='running')window.__safariMcpShot=null;return out})()",
+      { timeout: 30000 }
+    );
+    const shot = JSON.parse(String(raw || "{}"));
+    if (shot.state === "done" && shot.data) return shot.data;
+    if (shot.state === "error") throw new Error(`screen is locked and the page could not draw itself: ${shot.error}`);
+  }
+  throw new Error("screen is locked and the page did not finish drawing itself in time");
 }
 
 async function _screenshotFronted({ fullPage }) {
@@ -3992,6 +4115,7 @@ async function _screenshotFronted({ fullPage }) {
 
     // On macOS Tahoe, screencapture -l may briefly steal focus.
     // Save frontmost app via daemon so we can hide Safari if it stole focus.
+    const shotStart = Date.now();
     let previousBundleId = null;
     if (windowId) {
       const fa = await _helperGetFrontApp();
@@ -4040,7 +4164,7 @@ async function _screenshotFronted({ fullPage }) {
         // Re-activate previous app if screencapture stole focus (common on macOS Tahoe).
         // Centralized restore handles settle delay + hide fallback if activate is blocked.
         if (previousBundleId && previousBundleId !== "com.apple.Safari") {
-          await restoreFocusIfStolen(previousBundleId).catch(() => {});
+          await restoreFocusIfStolen(previousBundleId, shotStart).catch(() => {});
         }
         // Compress: convert PNG to JPEG (50% quality) + resize to max 1200px width
         // Cuts ~600KB PNG → ~60KB JPEG — critical for staying under 20MB context limit
@@ -4944,14 +5068,14 @@ export async function evaluate({ script }) {
 export async function getElementInfo({ selector }) {
   const sel = escJsSingleQuote(selector);
   return runJS(
-    `(function(){var el=document.querySelector('${sel}');if(!el)return 'Element not found';var r=el.getBoundingClientRect();return JSON.stringify({tag:el.tagName,text:el.textContent.trim().substring(0,200),href:el.href||'',value:el.value||'',visible:r.width>0&&r.height>0,rect:{x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)},attrs:Object.fromEntries([...el.attributes].map(function(a){return[a.name,a.value.substring(0,100)]}))})})()`
+    `(function(){${PAGE_FIELD_JS}var el=document.querySelector('${sel}');if(!el)return 'Element not found';var r=el.getBoundingClientRect();return JSON.stringify({tag:el.tagName,text:el.textContent.trim().substring(0,200),href:el.href||'',value:__mcpValue(el,el.value||''),visible:r.width>0&&r.height>0,rect:{x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)},attrs:Object.fromEntries([...el.attributes].map(function(a){return[a.name,(a.name==='value'?__mcpValue(el,a.value):a.value).substring(0,100)]}))})})()`
   );
 }
 
 export async function querySelectorAll({ selector, limit = 20 }) {
   const sel = escJsSingleQuote(selector);
   return runJS(
-    `JSON.stringify([...document.querySelectorAll('${sel}')].slice(0,${Number(limit)}).map(function(el,i){return{index:i,tag:el.tagName,text:el.textContent.trim().substring(0,100),href:el.href||undefined,value:el.value||undefined}}))`
+    `(function(){${PAGE_FIELD_JS}return JSON.stringify([...document.querySelectorAll('${sel}')].slice(0,${Number(limit)}).map(function(el,i){return{index:i,tag:el.tagName,text:el.textContent.trim().substring(0,100),href:el.href||undefined,value:__mcpValue(el,el.value)||undefined}}))})()`
   );
 }
 
@@ -5317,6 +5441,20 @@ export async function uploadFile({ selector, filePath, forceNative = false, veri
       finalResult = `${ghostPickup ? "NO PREVIEW — the page never showed the file. " : ""}${result} | Native file-dialog ${forceNative ? '(forced)' : '(ghost-pickup escalation)'} failed: ${nativeErr.message}`;
     }
   } else if (/verified 0 file|Upload attempted|el\.files is empty/i.test(result)) {
+    // Some composers (Google Business Profile, 26.10.2026) read the file and clear the input at
+    // once, so "verified 0" can be a success. With verifyPreview, a preview that appears settles
+    // it; on a locked screen that is the only check left, as the native dialog cannot open.
+    const before = Number((result.match(/\[previews=(-?\d+)\]/) || [])[1] ?? -1);
+    if (verifyPreview && before >= 0) {
+      const locked = await isScreenLocked();
+      const deadline = Date.now() + (locked ? 90000 : 3000);
+      let after = -1;
+      do {
+        await new Promise((r) => setTimeout(r, 2000));
+        after = Number(await runJS(`(${_PREVIEW_COUNT_JS})()`, { elsewhere }).catch(() => -1));
+      } while (Date.now() < deadline && !(after > before));
+      if (after > before) return `${result} | preview appeared (${before}→${after}): the page read the file and cleared the input`;
+    }
     try {
       finalResult = await _nativeFileUpload(sel, resolvedPath, safeName);
     } catch (nativeErr) {
@@ -5338,6 +5476,13 @@ export async function uploadFile({ selector, filePath, forceNative = false, veri
 async function _nativeFileUpload(sel, absPath, safeName) {
   // Gate first: step 1 restyles the input into an invisible full-size overlay.
   await assertScreenUnlocked();
+  // The OS file dialog only opens for a frontmost Safari and is driven with real
+  // keystrokes, so this path would pull Safari in front of whatever the user is doing.
+  // Run it only when Safari is already in front; never take the focus to get there.
+  const front = await saveFrontmostApp().catch(() => null);
+  if (front !== "com.apple.Safari") {
+    throw new Error("the native file dialog needs Safari in front, and taking the focus from the user is not allowed — skipped. Retry when Safari is the active app, or upload through the page's own drop zone.");
+  }
   // 1. Make the input clickable (hidden inputs have no hit-box) and read its viewport centre.
   const coordsJson = await runJS(
     `(function(){var el=document.querySelector('${sel}');if(!el){var all=document.querySelectorAll('*');for(var i=0;i<all.length;i++){var sr=all[i].shadowRoot;if(sr){el=sr.querySelector('${sel}');if(el)break;}}}if(!el)return JSON.stringify({error:'Element not found: ${sel}'});el.setAttribute('data-mcp-oldstyle',el.getAttribute('style')||'');el.style.cssText='position:fixed !important;top:42% !important;left:38% !important;width:320px !important;height:120px !important;opacity:0.02 !important;z-index:2147483647 !important;display:block !important;visibility:visible !important;pointer-events:auto !important';var r=el.getBoundingClientRect();return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});})()`
@@ -5685,6 +5830,7 @@ export async function takeSnapshot({ selector, _gen } = {}) {
 
   const result = await runJS(
     `(function(){
+      ${PAGE_FIELD_JS}
       var gen = ${gen};
       var id = 0;
       var lines = [];
@@ -5800,7 +5946,7 @@ export async function takeSnapshot({ selector, _gen } = {}) {
 
           // Value for inputs
           if (el.value !== undefined && el.value !== '' && el.tagName !== 'BUTTON') {
-            line += ' value="' + String(el.value).substring(0,50).replace(/"/g, "'") + '"';
+            line += ' value="' + String(__mcpValue(el, el.value)).substring(0,50).replace(/"/g, "'") + '"';
           }
           // Checked state
           if (el.checked) line += ' checked';
@@ -5916,6 +6062,7 @@ export async function getAccessibilityTree({ selector, maxDepth = 5 }) {
   const sel = selector ? `'${escJsSingleQuote(selector)}'` : "null";
   return runJS(
     `(function(){
+      ${PAGE_FIELD_JS}
       function buildTree(el, depth) {
         if (!el || depth > ${Number(maxDepth)}) return null;
         var role = el.getAttribute('role') || el.tagName.toLowerCase();
@@ -5945,7 +6092,7 @@ export async function getAccessibilityTree({ selector, maxDepth = 5 }) {
         if (el.tagName === 'IMG') { node.alt = el.alt || '(missing)'; node.src = el.src; }
         if (['INPUT','TEXTAREA','SELECT'].includes(el.tagName)) {
           node.type = el.type || el.tagName.toLowerCase();
-          node.value = (el.value || '').substring(0, 100);
+          node.value = (__mcpValue(el, el.value) || '').substring(0, 100);
           if (el.required) node.required = true;
           if (el.placeholder) node.placeholder = el.placeholder;
         }
@@ -6083,7 +6230,7 @@ export async function clipboardRead() {
   // Acquire lock to avoid reading during a write/restore cycle
   await _acquireClipboardLock(3000); // Short timeout — reads are fast
   try {
-    const text = await execFileAsync("pbpaste", []);
+    const text = await execFileAsync("pbpaste", [], { env: PB_ENV });
     return text.stdout;
   } catch {
     return "(clipboard empty or contains non-text data)";
@@ -6137,7 +6284,7 @@ export function flushClipboardRestore() {
   const content = _pendingClipboardRestore;
   _pendingClipboardRestore = undefined;
   try {
-    spawnSync("pbcopy", [], { input: content });
+    spawnSync("pbcopy", [], { input: content, env: PB_ENV });
   } catch { /* best effort — we're exiting anyway */ }
   _releaseClipboardLock();
 }
@@ -6741,6 +6888,7 @@ export async function doctor() {
 export async function detectForms() {
   return runJS(
     `(function(){
+      ${PAGE_FIELD_JS}
       var forms = [...document.querySelectorAll('form')];
       if (forms.length === 0) {
         var inputs = document.querySelectorAll('input, textarea, select');
@@ -6748,7 +6896,7 @@ export async function detectForms() {
           return JSON.stringify([{
             index: 0, action: '(no form tag)', method: '', fields: [...inputs].slice(0, 30).map(function(el) {
               return { tag: el.tagName, type: el.type || '', name: el.name || '', id: el.id || '',
-                placeholder: el.placeholder || '', required: el.required, value: (el.value || '').substring(0, 50),
+                placeholder: el.placeholder || '', required: el.required, value: (__mcpValue(el, el.value) || '').substring(0, 50),
                 selector: el.id ? '#' + el.id : (el.name ? '[name="' + el.name + '"]' : el.tagName.toLowerCase() + '[type="' + el.type + '"]') };
             })
           }]);
@@ -6758,7 +6906,7 @@ export async function detectForms() {
       return JSON.stringify(forms.map(function(form, i) {
         var fields = [...form.querySelectorAll('input, textarea, select')].map(function(el) {
           return { tag: el.tagName, type: el.type || '', name: el.name || '', id: el.id || '',
-            placeholder: el.placeholder || '', required: el.required, value: (el.value || '').substring(0, 50),
+            placeholder: el.placeholder || '', required: el.required, value: (__mcpValue(el, el.value) || '').substring(0, 50),
             selector: el.id ? '#' + el.id : (el.name ? '[name="' + el.name + '"]' : el.tagName.toLowerCase()) };
         });
         return { index: i, action: form.action || '', method: form.method || 'GET', id: form.id || '',

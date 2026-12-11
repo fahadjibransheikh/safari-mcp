@@ -5,7 +5,8 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { sessionCtx } from "./session-context.js";
 import { _dropSession } from "./safari.js";
 
@@ -25,16 +26,42 @@ export function planTransport(env = {}) {
   return { kind: "stdio" };
 }
 
+// Optional bearer token for HTTP mode. The loopback bind and the Host/Origin check keep other
+// machines and web pages out, but any local process can still open the port, and every tool here
+// runs in the user's logged-in Safari under this daemon's Automation grant. A token closes the
+// port to local processes that cannot read it (sandboxed apps, other user accounts).
+// SAFARI_MCP_HTTP_TOKEN holds the token itself; SAFARI_MCP_HTTP_TOKEN_FILE names a file that holds
+// it, so a launchd plist or a shell profile need not contain the secret. Neither set = no auth,
+// the historical behaviour. A token source that is set but unusable throws: a daemon that was
+// asked for auth must not start open.
+export function resolveHttpToken(env = {}) {
+  const file = env.SAFARI_MCP_HTTP_TOKEN_FILE;
+  const token = (file ? readFileSync(file, "utf8") : env.SAFARI_MCP_HTTP_TOKEN || "").trim();
+  if (file && !token) throw new Error(`SAFARI_MCP_HTTP_TOKEN_FILE is empty: ${file}`);
+  return token || null;
+}
+
+// Constant-time check of an Authorization header against the expected token. Hashing both sides
+// first gives timingSafeEqual the equal-length buffers it requires without leaking the length.
+export function isAuthorized(header, token) {
+  const match = /^Bearer\s+(.+)$/i.exec(typeof header === "string" ? header.trim() : "");
+  if (!match) return false;
+  const digest = (s) => createHash("sha256").update(s).digest();
+  return timingSafeEqual(digest(match[1]), digest(token));
+}
+
 // Connects an McpServer over the chosen transport and returns a handle with close().
 // `createServer` is a FACTORY (() => McpServer) — McpServer is single-connection, so the HTTP
 // path builds a fresh server per session. That's protocol plumbing only: safari's tab/ownership
 // state lives at module scope and is shared across sessions (correct — one physical Safari window),
 // so per-session servers still drive the same Safari. stdio calls the factory exactly once, so its
 // path is behaviourally identical to the historical inline `new McpServer(); connect(stdio)`.
-// `onSessionClosed(sessionId)` runs when an HTTP session ends: on its DELETE, or when it has been
-// idle for SAFARI_MCP_SESSION_IDLE_MIN minutes (default 30, 0 = never). Clients often exit
-// without the DELETE, and those sessions' tabs otherwise stayed open until the daemon restarted.
-export async function startTransport(createMcpServer, env = process.env, { onSessionClosed } = {}) {
+//
+// `onSessionClosed(sessionId)` runs once when an HTTP session ends: on its DELETE, or after
+// SAFARI_MCP_SESSION_IDLE_MIN idle minutes when that is a positive number. Unset or 0 never ends
+// a session for being quiet, so a client that is only waiting keeps its tabs and receipts.
+/** @param {{ onSessionClosed?: (sessionId: string) => unknown }} [hooks] */
+export async function startTransport(createMcpServer, env = process.env, hooks = {}) {
   const plan = planTransport(env);
 
   if (plan.kind === "stdio") {
@@ -43,20 +70,21 @@ export async function startTransport(createMcpServer, env = process.env, { onSes
     return { kind: "stdio", async close() {} };
   }
 
+  const token = resolveHttpToken(env);
+
   // One StreamableHTTP transport per MCP session (keyed by Mcp-Session-Id), all sharing the single
   // McpServer — this is the SDK's supported multi-client pattern. safari's tab/ownership state stays
   // module-global (correct: one physical Safari window), so sessions share Safari but each gets its
   // own protocol channel for request/response routing.
   const transports = new Map();
+  // Idle reaper (ideas from PR #202 by @fahadjibransheikh), off unless the env asks for it.
   const lastSeen = new Map();
-  const idleMs = parseFloat(env.SAFARI_MCP_SESSION_IDLE_MIN ?? "30") * 60000;
+  const idleMs = Number(env.SAFARI_MCP_SESSION_IDLE_MIN) * 60_000;
   const reaper = idleMs > 0
     ? setInterval(() => {
         const cutoff = Date.now() - idleMs;
-        for (const [id, seen] of lastSeen) {
-          if (seen < cutoff) transports.get(id)?.close().catch(() => {});
-        }
-      }, Math.min(60000, idleMs / 2))
+        for (const [id, seen] of lastSeen) if (seen < cutoff) transports.get(id)?.close().catch(() => {});
+      }, Math.min(60_000, idleMs / 2))
     : null;
   reaper?.unref();
 
@@ -67,6 +95,14 @@ export async function startTransport(createMcpServer, env = process.env, { onSes
         res.statusCode = 403;
         res.end(
           JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Forbidden: non-loopback Host or Origin" }, id: null })
+        );
+        return;
+      }
+      if (token && !isAuthorized(req.headers.authorization, token)) {
+        res.statusCode = 401;
+        res.setHeader("WWW-Authenticate", "Bearer");
+        res.end(
+          JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Unauthorized: missing or wrong bearer token" }, id: null })
         );
         return;
       }
@@ -91,11 +127,11 @@ export async function startTransport(createMcpServer, env = process.env, { onSes
         });
         transport.onclose = () => {
           const id = transport.sessionId;
-          if (!id || !transports.has(id)) return;
+          if (!id || !transports.has(id)) return; // already ended
           transports.delete(id);
           lastSeen.delete(id);
           _dropSession(id);
-          Promise.resolve(onSessionClosed?.(id)).catch(() => {});
+          Promise.resolve().then(() => hooks.onSessionClosed?.(id)).catch(() => {});
         };
         const server = createMcpServer(); // fresh server per session (McpServer is single-connection)
         await server.connect(transport);
@@ -122,7 +158,7 @@ export async function startTransport(createMcpServer, env = process.env, { onSes
         return;
       }
 
-      if (sid) lastSeen.set(sid, Date.now());
+      if (sid && lastSeen.has(sid)) lastSeen.set(sid, Date.now());
       await sessionCtx.run({ sessionId: sid ?? "_init" }, () => transport.handleRequest(req, res, body));
     } catch {
       if (!res.headersSent) {
